@@ -175,6 +175,25 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     return @"two";
 }
 
+// An inFJSRuntime: shadow selector gets FJSValues and the runtime, and returns an FJSValue. JavaScript calls it as shadowJoinWith(a, b).
+- (FJSValue*)shadowJoin:(FJSValue*)a with:(FJSValue*)b inFJSRuntime:(FJSRuntime*)runtime {
+    
+    if (![a isKindOfClass:[FJSValue class]] || ![b isKindOfClass:[FJSValue class]] || ![runtime isKindOfClass:[FJSRuntime class]]) {
+        return [FJSValue valueWithString:@"wrong argument types" inRuntime:runtime];
+    }
+    
+    return [FJSValue valueWithString:[NSString stringWithFormat:@"%@~%@", [a toObject], [b toObject]] inRuntime:runtime];
+}
+
+// Both a plain selector and its inFJSRuntime: shadow, like the underscore form, the shadow one wins.
+- (NSString*)preferShadow:(id)a with:(id)b {
+    return @"plain";
+}
+
+- (FJSValue*)preferShadow:(FJSValue*)a with:(FJSValue*)b inFJSRuntime:(FJSRuntime*)runtime {
+    return [FJSValue valueWithString:@"shadow" inRuntime:runtime];
+}
+
 - (void)dealloc {
     FJSSimpleTestsDeallocHappend++;
 }
@@ -435,6 +454,12 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     XCTAssertEqualObjects([[runtime evaluateScript:@"c.ambiguous_name_(1, 2);"] toObject], @"one");
     XCTAssertEqualObjects([[runtime evaluateScript:@"c.ambiguous_Name_(1, 2);"] toObject], @"two");
 
+    // inFJSRuntime: shadow selectors.
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.shadowJoin_with('a', 'b');"] toObject], @"a~b");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.shadowJoinWith('a', 'b');"] toObject], @"a~b");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.preferShadow_with(1, 2);"] toObject], @"shadow");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.preferShadowWith(1, 2);"] toObject], @"shadow");
+    
     // Names that aren't methods at all still come back undefined.
     XCTAssert([[runtime evaluateScript:@"typeof c.notAMethodAtAll === 'undefined';"] toBOOL]);
 

@@ -149,6 +149,32 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     return d - f;
 }
 
+- (NSString*)joinString:(NSString*)a withString:(NSString*)b {
+    return [NSString stringWithFormat:@"%@-%@", a, b];
+}
+
++ (NSString*)classJoinString:(NSString*)a withString:(NSString*)b {
+    return [NSString stringWithFormat:@"%@+%@", a, b];
+}
+
+// An exact camelCase selector has to win over the collapsed name of exactMatch:wins:
+- (NSString*)exactMatchWins {
+    return @"exact";
+}
+
+- (NSString*)exactMatch:(id)a wins:(id)b {
+    return @"collapsed";
+}
+
+// These two collapse to the same name (ambiguousName), so neither should be reachable that way.
+- (NSString*)ambiguous:(id)a name:(id)b {
+    return @"one";
+}
+
+- (NSString*)ambiguous:(id)a Name:(id)b {
+    return @"two";
+}
+
 - (void)dealloc {
     FJSSimpleTestsDeallocHappend++;
 }
@@ -373,6 +399,48 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     
     
     
+}
+
+- (void)testCollapsedSelectorNames {
+
+    FJSRuntime *runtime = [[FJSRuntime alloc] init];
+
+    [runtime evaluateScript:@"var c = FJSTestClass.new();"];
+
+    // The underscore form keeps working.
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.joinString_withString_('a', 'b');"] toObject], @"a-b");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.joinString_withString('a', 'b');"] toObject], @"a-b");
+
+    // camelCase form, called twice so the second goes through the cached symbol.
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.joinStringWithString('a', 'b');"] toObject], @"a-b");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.joinStringWithString('c', 'd');"] toObject], @"c-d");
+
+    // Class methods.
+    XCTAssertEqualObjects([[runtime evaluateScript:@"FJSTestClass.classJoinStringWithString('a', 'b');"] toObject], @"a+b");
+
+    // Existing multi-part methods.
+    XCTAssert(FJSEqualFloats([[runtime evaluateScript:@"c.addDoubleFloat(120, 4.5);"] toDouble], 124.5));
+    XCTAssert(FJSEqualFloats([[runtime evaluateScript:@"c.floatAddDouble(4.5, 120);"] toDouble], 115.5));
+
+    // Inherited from a framework class: NSMutableDictionary's setObject:forKey:.
+    [runtime evaluateScript:@"var d = NSMutableDictionary.new(); d.setObjectForKey('v', 'k');"];
+    XCTAssertEqualObjects([[runtime evaluateScript:@"d.objectForKey('k');"] toObject], @"v");
+
+    // An exact selector wins over a collapsed one.
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.exactMatchWins();"] toObject], @"exact");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.exactMatch_wins_(1, 2);"] toObject], @"collapsed");
+
+    // Two selectors collapse to the same name, so we don't pick one.
+    XCTAssert([[runtime evaluateScript:@"typeof c.ambiguousName === 'undefined';"] toBOOL]);
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.ambiguous_name_(1, 2);"] toObject], @"one");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"c.ambiguous_Name_(1, 2);"] toObject], @"two");
+
+    // Names that aren't methods at all still come back undefined.
+    XCTAssert([[runtime evaluateScript:@"typeof c.notAMethodAtAll === 'undefined';"] toBOOL]);
+
+    [runtime evaluateScript:@"c = null; d = null;"];
+
+    [runtime shutdown];
 }
 
 - (void)testNSArrayForOfIteration {

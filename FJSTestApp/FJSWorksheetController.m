@@ -3,6 +3,15 @@
 #import <QuartzCore/QuartzCore.h>
 #import "FJSCocoaScriptPreprocessor.h"
 
+/*
+ 
+ THIS CLASS IS A VIBE CODED ABOMINATION.
+ 
+ It’s meant to be something quick and dirty, and will change in the future (hopefully). Think of it as a sketch for something to come in the future.
+ 
+ */
+
+
 static NSString * const FJSWorksheetDraftKey = @"FJSWorksheetDraftContents";
 
 // Core Animation renders this spinner independently of the app's main run loop.

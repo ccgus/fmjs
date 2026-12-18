@@ -238,11 +238,113 @@
     *withArgs = [methodName stringByAppendingString:@":inFJSRuntime:"];
 }
 
+// Turns a multi-part selector into the camelCase name JavaScript can call it by:
+// setPixels:withOptions: -> setPixelsWithOptions
+// Returns nil for selectors that don't get a collapsed name: ones with fewer than two parts (those are
+// already reachable as foo or foo_), ones with underscores (they can't be reached through foo_bar_ anyway),
+// ones with empty parts (foo::), and FJS's own InFJSRuntime: shadow selectors.
+static NSString *FJSCollapsedNameForSelectorName(NSString *selectorName) {
+
+    if ([selectorName rangeOfString:@"_"].location != NSNotFound) {
+        return nil;
+    }
+
+    if ([selectorName hasSuffix:@"InFJSRuntime:"] || [selectorName hasSuffix:@"inFJSRuntime:"]) {
+        return nil;
+    }
+
+    NSArray<NSString*> *parts = [selectorName componentsSeparatedByString:@":"];
+
+    // "setPixels:withOptions:" splits into @[@"setPixels", @"withOptions", @""].
+    if ([parts count] < 3 || [[parts lastObject] length]) {
+        return nil;
+    }
+
+    NSMutableString *collapsed = [NSMutableString string];
+    for (NSUInteger idx = 0; idx < [parts count] - 1; idx++) {
+
+        NSString *part = parts[idx];
+        if (![part length]) {
+            return nil;
+        }
+
+        if (idx == 0) {
+            [collapsed appendString:part];
+        }
+        else {
+            [collapsed appendString:[[part substringToIndex:1] uppercaseString]];
+            [collapsed appendString:[part substringFromIndex:1]];
+        }
+    }
+
+    return collapsed;
+}
+
+// Returns a map of collapsed name -> selector name for every multi-part method on the class (walking up
+// superclasses). If two different selectors collapse to the same name, the value is NSNull so that we
+// refuse to guess. The maps are built once per class and cached.
+static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOOL isClassMethod) {
+
+    static NSMapTable *instanceMaps;
+    static NSMapTable *classMaps;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instanceMaps = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
+        classMaps    = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
+    });
+
+    NSMapTable *maps = isClassMethod ? classMaps : instanceMaps;
+
+    @synchronized (maps) {
+
+        NSDictionary *map = [maps objectForKey:c];
+        if (map) {
+            return map;
+        }
+
+        NSMutableDictionary *newMap = [NSMutableDictionary dictionary];
+
+        for (Class k = c; k; k = class_getSuperclass(k)) {
+
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(isClassMethod ? object_getClass(k) : k, &methodCount);
+
+            for (unsigned int idx = 0; idx < methodCount; idx++) {
+
+                NSString *selectorName = NSStringFromSelector(method_getName(methods[idx]));
+                NSString *collapsed = FJSCollapsedNameForSelectorName(selectorName);
+                if (!collapsed) {
+                    continue;
+                }
+
+                id existing = newMap[collapsed];
+                if (!existing) {
+                    newMap[collapsed] = selectorName;
+                }
+                else if (![existing isEqual:selectorName]) {
+                    newMap[collapsed] = [NSNull null];
+                }
+            }
+
+            free(methods);
+        }
+
+        [maps setObject:newMap forKey:c];
+
+        return newMap;
+    }
+}
 
 - (FJSSymbol*)methodNamed:(NSString*)methodName isClass:(BOOL)isClassMethod {
-    
+    return [self methodNamed:methodName isClass:isClassMethod allowCollapsedLookup:YES];
+}
+
+- (FJSSymbol*)methodNamed:(NSString*)methodName isClass:(BOOL)isClassMethod allowCollapsedLookup:(BOOL)allowCollapsedLookup {
+
+    NSString *originalMethodName = methodName;
+
     methodName = [methodName stringByReplacingOccurrencesOfString:@"_" withString:@":"];
-    
+
     NSString *methodNameWithArgAdded = [methodName stringByAppendingString:@":"];
     NSString *inFJSRuntimeNA, *inFJSRuntimeA;
     [self methodNamesForInFJSRuntime:methodName getNoArgs:&inFJSRuntimeNA getWithArgs:&inFJSRuntimeA];
@@ -264,7 +366,8 @@
         NSString *superClassName = NSStringFromClass(superClass);
         FJSSymbol *superClassSymbol = [FJSSymbol symbolForName:superClassName];
         if (superClassSymbol) {
-            FJSSymbol *methodSymbol = [superClassSymbol methodNamed:methodName isClass:isClassMethod];
+            // No collapsed lookup here: an exact match on our own class (checked below) has to win over a collapsed match on a superclass.
+            FJSSymbol *methodSymbol = [superClassSymbol methodNamed:methodName isClass:isClassMethod allowCollapsedLookup:NO];
             if (methodSymbol) {
                 return methodSymbol;
             }
@@ -323,12 +426,23 @@
         [methodSymbol unmangleArgs];
         
         [(isClassMethod ? [self classMethods] : [self instanceMethods]) addObject:methodSymbol];
-        
+
         return methodSymbol;
     }
-    
+
+    // Last chance: setPixelsWithOptions -> setPixels:withOptions:
+    // Only for plain names (no underscores), so foo_bar_ keeps meaning exactly foo:bar:.
+    if (allowCollapsedLookup && [originalMethodName length] && [originalMethodName rangeOfString:@"_"].location == NSNotFound) {
+
+        id selectorName = FJSCollapsedSelectorMapForClass(c, isClassMethod)[originalMethodName];
+        if ([selectorName isKindOfClass:[NSString class]]) {
+            // Look the real selector up the normal way, so bridge support types are used when there are any.
+            return [self methodNamed:selectorName isClass:isClassMethod allowCollapsedLookup:NO];
+        }
+    }
+
     return nil;
-    
+
 }
 
 + (FJSSymbol*)symbolForBlockTypeEncoding:(const char*)typeEncoding {

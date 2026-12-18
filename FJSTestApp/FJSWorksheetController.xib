@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.Cocoa.XIB" version="3.0" toolsVersion="25509" targetRuntime="MacOSX.Cocoa" propertyAccessControl="none" useAutolayout="YES" customObjectInstantitationMethod="direct">
+    <dependencies>
+        <deployment identifier="macosx"/>
+        <plugIn identifier="com.apple.InterfaceBuilder.CocoaPlugin" version="25509"/>
+        <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
+    </dependencies>
+    <objects>
+        <customObject id="-2" userLabel="File's Owner" customClass="FJSWorksheetController">
+            <connections>
+                <outlet property="runButton" destination="worksheet-run" id="owner-run"/>
+                <outlet property="runSpinner" destination="worksheet-spinner" id="owner-spinner"/>
+                <outlet property="textView" destination="worksheet-editor" id="owner-editor"/>
+                <outlet property="window" destination="worksheet-window" id="owner-window"/>
+            </connections>
+        </customObject>
+        <customObject id="-1" userLabel="First Responder" customClass="FirstResponder"/>
+        <customObject id="-3" userLabel="Application" customClass="NSObject"/>
+        <window title="JavaScript Worksheet" releasedWhenClosed="NO" visibleAtLaunch="NO" animationBehavior="default" id="worksheet-window">
+            <windowStyleMask key="styleMask" titled="YES" closable="YES" miniaturizable="YES" resizable="YES"/>
+            <rect key="contentRect" x="196" y="240" width="720" height="520"/>
+            <rect key="screenRect" x="0.0" y="0.0" width="2560" height="1410"/>
+            <value key="minSize" type="size" width="400" height="280"/>
+            <view key="contentView" id="worksheet-content">
+                <rect key="frame" x="0.0" y="0.0" width="720" height="520"/>
+                <autoresizingMask key="autoresizingMask"/>
+                <subviews>
+                    <button toolTip="Run the selection, or the whole worksheet if nothing is selected (⌘Return)" verticalHuggingPriority="750" translatesAutoresizingMaskIntoConstraints="NO" id="worksheet-run">
+                        <rect key="frame" x="661" y="12" width="47" height="24"/>
+                        <buttonCell key="cell" type="push" title="Run" bezelStyle="rounded" alignment="center" borderStyle="border" inset="2" id="run-cell">
+                            <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
+                            <font key="font" metaFont="system"/>
+                            <string key="keyEquivalent" base64-UTF8="YES">
+DQ
+</string>
+                            <modifierMask key="keyEquivalentModifierMask" command="YES"/>
+                        </buttonCell>
+                        <connections>
+                            <action selector="runScript:" target="-2" id="run-action"/>
+                        </connections>
+                    </button>
+                    <button verticalHuggingPriority="750" translatesAutoresizingMaskIntoConstraints="NO" id="worksheet-console">
+                        <rect key="frame" x="12" y="12" width="110" height="24"/>
+                        <buttonCell key="cell" type="push" title="Show Console" bezelStyle="rounded" alignment="center" borderStyle="border" inset="2" id="console-cell">
+                            <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
+                            <font key="font" metaFont="system"/>
+                        </buttonCell>
+                        <connections>
+                            <action selector="showConsole:" target="-2" id="console-action"/>
+                        </connections>
+                    </button>
+                    <scrollView borderType="none" autohidesScrollers="YES" horizontalLineScroll="13" horizontalPageScroll="10" verticalLineScroll="13" verticalPageScroll="10" translatesAutoresizingMaskIntoConstraints="NO" id="worksheet-scroll">
+                        <rect key="frame" x="0.0" y="48" width="720" height="472"/>
+                        <clipView key="contentView" id="worksheet-clip">
+                            <rect key="frame" x="0.0" y="0.0" width="720" height="472"/>
+                            <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                            <subviews>
+                                <textView importsGraphics="NO" richText="NO" horizontallyResizable="YES" verticallyResizable="YES" allowsUndo="YES" id="worksheet-editor" customClass="FJSWorksheetTextView">
+                                    <rect key="frame" x="0.0" y="0.0" width="720" height="472"/>
+                                    <autoresizingMask key="autoresizingMask"/>
+                                    <color key="backgroundColor" name="textBackgroundColor" catalog="System" colorSpace="catalog"/>
+                                    <size key="minSize" width="720" height="472"/>
+                                    <size key="maxSize" width="10000000" height="10000000"/>
+                                    <color key="insertionPointColor" name="textColor" catalog="System" colorSpace="catalog"/>
+                                    <connections>
+                                        <outlet property="delegate" destination="-2" id="editor-delegate"/>
+                                    </connections>
+                                </textView>
+                            </subviews>
+                        </clipView>
+                        <scroller key="horizontalScroller" hidden="YES" wantsLayer="YES" horizontal="YES" id="worksheet-horizontal">
+                            <rect key="frame" x="1" y="427" width="694" height="17"/>
+                            <autoresizingMask key="autoresizingMask"/>
+                        </scroller>
+                        <scroller key="verticalScroller" hidden="YES" wantsLayer="YES" horizontal="NO" id="worksheet-vertical">
+                            <rect key="frame" x="678" y="1" width="17" height="458"/>
+                            <autoresizingMask key="autoresizingMask"/>
+                        </scroller>
+                    </scrollView>
+                    <button translatesAutoresizingMaskIntoConstraints="NO" id="worksheet-open">
+                        <rect key="frame" x="130" y="12" width="68" height="24"/>
+                        <buttonCell key="cell" type="push" title="Open…" bezelStyle="rounded" alignment="center" borderStyle="border" id="open-cell">
+                            <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
+                            <font key="font" metaFont="system"/>
+                        </buttonCell>
+                        <connections>
+                            <action selector="openScript:" target="-2" id="open-action"/>
+                        </connections>
+                    </button>
+                    <button translatesAutoresizingMaskIntoConstraints="NO" id="worksheet-save">
+                        <rect key="frame" x="206" y="12" width="53" height="24"/>
+                        <buttonCell key="cell" type="push" title="Save" bezelStyle="rounded" alignment="center" borderStyle="border" id="save-cell">
+                            <behavior key="behavior" pushIn="YES" lightByBackground="YES" lightByGray="YES"/>
+                            <font key="font" metaFont="system"/>
+                        </buttonCell>
+                        <connections>
+                            <action selector="saveScript:" target="-2" id="save-action"/>
+                        </connections>
+                    </button>
+                    <customView hidden="YES" translatesAutoresizingMaskIntoConstraints="NO" id="worksheet-spinner" customClass="FJSWorksheetProgressIndicator">
+                        <rect key="frame" x="620" y="14" width="16" height="16"/>
+                    </customView>
+                </subviews>
+                <constraints>
+                    <constraint firstItem="worksheet-spinner" firstAttribute="leading" relation="greaterThanOrEqual" secondItem="worksheet-save" secondAttribute="trailing" constant="8" id="button-spacing"/>
+                    <constraint firstItem="worksheet-console" firstAttribute="centerY" secondItem="worksheet-run" secondAttribute="centerY" id="console-center"/>
+                    <constraint firstItem="worksheet-console" firstAttribute="leading" secondItem="worksheet-content" secondAttribute="leading" constant="12" id="console-leading"/>
+                    <constraint firstItem="worksheet-open" firstAttribute="centerY" secondItem="worksheet-run" secondAttribute="centerY" id="open-center"/>
+                    <constraint firstItem="worksheet-open" firstAttribute="leading" secondItem="worksheet-console" secondAttribute="trailing" constant="8" id="open-leading"/>
+                    <constraint firstAttribute="bottom" secondItem="worksheet-run" secondAttribute="bottom" constant="12" id="run-bottom"/>
+                    <constraint firstAttribute="trailing" secondItem="worksheet-run" secondAttribute="trailing" constant="12" id="run-trailing"/>
+                    <constraint firstItem="worksheet-save" firstAttribute="centerY" secondItem="worksheet-run" secondAttribute="centerY" id="save-center"/>
+                    <constraint firstItem="worksheet-save" firstAttribute="leading" secondItem="worksheet-open" secondAttribute="trailing" constant="8" id="save-leading"/>
+                    <constraint firstItem="worksheet-run" firstAttribute="top" secondItem="worksheet-scroll" secondAttribute="bottom" constant="12" id="scroll-bottom"/>
+                    <constraint firstItem="worksheet-scroll" firstAttribute="leading" secondItem="worksheet-content" secondAttribute="leading" id="scroll-leading"/>
+                    <constraint firstItem="worksheet-scroll" firstAttribute="top" secondItem="worksheet-content" secondAttribute="top" id="scroll-top"/>
+                    <constraint firstAttribute="trailing" secondItem="worksheet-scroll" secondAttribute="trailing" id="scroll-trailing"/>
+                    <constraint firstItem="worksheet-spinner" firstAttribute="centerY" secondItem="worksheet-run" secondAttribute="centerY" id="spinner-center"/>
+                    <constraint firstItem="worksheet-spinner" firstAttribute="height" constant="16" id="spinner-height"/>
+                    <constraint firstItem="worksheet-spinner" firstAttribute="trailing" secondItem="worksheet-run" secondAttribute="leading" constant="-8" id="spinner-trailing"/>
+                    <constraint firstItem="worksheet-spinner" firstAttribute="width" constant="16" id="spinner-width"/>
+                </constraints>
+            </view>
+            <connections>
+                <outlet property="initialFirstResponder" destination="worksheet-editor" id="window-editor"/>
+            </connections>
+            <point key="canvasLocation" x="139" y="142"/>
+        </window>
+    </objects>
+</document>

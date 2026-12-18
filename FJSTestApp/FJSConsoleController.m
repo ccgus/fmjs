@@ -203,7 +203,7 @@ NSString *FJSConsoleControllerIsRequestingInterpreterReloadNotification = @"FJSC
         return;
     }
     
-    if ([[_consoleInputField stringValue] hasPrefix:@"/"]) {
+    if ([[_consoleInputField stringValue] hasPrefix:@"/"] && !([[_consoleInputField stringValue] hasPrefix:@"//"] || [[_consoleInputField stringValue] hasPrefix:@"/*"])) {
         
         if ([[_consoleInputField stringValue] isEqualToString:@"/clear"]) {
             [self clearConsole:self];

@@ -8,6 +8,7 @@
 
 #import "AppDelegate.h"
 #import "FJSConsoleController.h"
+#import "FJSWorksheetController.h"
 #import <FMJS/FJS.h>
 
 @interface AppDelegate ()
@@ -16,6 +17,7 @@
 
 @property (strong) FJSConsoleController *consoleController;
 @property (strong) FJSRuntime *rt;
+@property (strong) FJSWorksheetController *worksheetController;
 
 @end
 
@@ -29,11 +31,20 @@
     _consoleController = [FJSConsoleController consoleControllerWithRuntime:_rt];
     
     [_consoleController appendToConsole:@"Hello World."];
+    _worksheetController = [[FJSWorksheetController alloc] initWithRuntime:_rt consoleController:_consoleController];
+    [_worksheetController popOutWindow];
+    NSMenuItem *worksheetItem = [[NSMenuItem alloc] initWithTitle:@"JavaScript Worksheet" action:@selector(showWorksheet:) keyEquivalent:@""];
+    [worksheetItem setTarget:self];
+    [[NSApp windowsMenu] addItem:worksheetItem];
 }
 
 
 - (void)applicationWillTerminate:(NSNotification *)aNotification {
     // Insert code here to tear down your application
+}
+
+- (IBAction)showWorksheet:(id)sender {
+    [_worksheetController popOutWindow];
 }
 
 - (IBAction)runScriptAction:(id)sender {

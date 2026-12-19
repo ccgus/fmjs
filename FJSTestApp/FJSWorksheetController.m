@@ -275,7 +275,7 @@ static NSString * const FJSWorksheetDraftKey = @"FJSWorksheetDraftContents";
     
     NSTextView *editor = [self textView];
     NSString *draft = [[NSUserDefaults standardUserDefaults] stringForKey:FJSWorksheetDraftKey];
-    [[[editor textStorage] mutableString] setString:draft ?: @"print('Hello World.');"];
+    [[[editor textStorage] mutableString] setString:draft ? draft : @"print('Hello World.');"];
     [editor setRichText:NO];
     [editor setAllowsUndo:YES];
     [editor setUsesFindBar:YES];
@@ -708,7 +708,7 @@ static NSString * const FJSWorksheetDraftKey = @"FJSWorksheetDraftContents";
             if (!exception && result) {
                 JSContext *wrapper = [JSContext contextWithJSGlobalContextRef:(JSGlobalContextRef)context];
                 NSArray *properties = [[JSValue valueWithJSValueRef:result inContext:wrapper] toArray];
-                [names addObjectsFromArray:properties ?: @[]];
+                [names addObjectsFromArray:properties ? properties : @[]];
             }
             return;
         }

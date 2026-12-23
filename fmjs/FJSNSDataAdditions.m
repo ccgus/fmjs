@@ -106,6 +106,10 @@ static size_t FJSTypedArrayElementSize(JSTypedArrayType type) {
 
 - (FJSValue*)toTypedArrayNoCopy:(JSTypedArrayType)type runtime:(FJSRuntime*)runtime {
     
+    if (![self length]) {
+        return [self toTypedArray:type runtime:runtime]; // There aren't any bytes to share, and JSC won't take NULL for them.
+    }
+    
     CFRetain((__bridge CFTypeRef)(self));
     
     if (type == kJSTypedArrayTypeArrayBuffer) {
@@ -155,6 +159,13 @@ static size_t FJSTypedArrayElementSize(JSTypedArrayType type) {
     
     JSValueRef outErr = NULL;
     JSObjectRef jsArrayObject = [array JSObjectRef];
+    
+    if (JSValueGetTypedArrayType([runtime contextRef], jsArrayObject, &outErr) == kJSTypedArrayTypeArrayBuffer) {
+        void *bufferBytes = JSObjectGetArrayBufferBytesPtr([runtime contextRef], jsArrayObject, &outErr);
+        size_t bufferLength = JSObjectGetArrayBufferByteLength([runtime contextRef], jsArrayObject, &outErr);
+        NSData *bufferData = [NSData dataWithBytes:bufferBytes length:(bufferBytes ? bufferLength : 0)];
+        return [FJSValue valueWithInstance:(__bridge CFTypeRef _Nonnull)(bufferData) inRuntime:runtime];
+    }
     
     // The bytes pointer is the start of the backing ArrayBuffer, so views created with an offset need it applied.
     size_t byteOffset = JSObjectGetTypedArrayByteOffset([runtime contextRef], jsArrayObject, &outErr);

@@ -105,19 +105,28 @@ static char ** runtimeCompletion(const char * text, int start, int end);
 static char ** runtimeCompletion(const char * text, int start, int end) {
     char ** matches = NULL;
     NSString *query = [NSString stringWithUTF8String:text];
+    if (!query) {
+        return NULL;
+    }
+    
     NSArray *symbols = [[[FJSSymbolManager sharedManager] symbolNames] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self beginswith %@", query]];
     NSUInteger count = [symbols count];
     if (count > 0) {
-        matches = (char **)malloc(sizeof(char *) * ([symbols count] + 1));
         
-        for (NSUInteger i=0; i<count; i++) {
-            NSString *string = [symbols objectAtIndex:i];
-            char * aString = (char *)[string UTF8String];
-            char * name = (char *)malloc(strlen(aString) + 1);
-            strcpy(name, aString);
-            matches[i] = name;
+        // The first match is what readline replaces the text with, so it needs to be whatever they all start with. The rest are what get listed.
+        NSString *common = [symbols firstObject];
+        for (NSString *string in symbols) {
+            common = [common commonPrefixWithString:string options:NSLiteralSearch];
         }
-        matches[count] = NULL;
+        
+        matches = (char **)calloc(count + 2, sizeof(char *));
+        matches[0] = strdup([common UTF8String]);
+        
+        if (count > 1) {
+            for (NSUInteger i=0; i<count; i++) {
+                matches[i + 1] = strdup([[symbols objectAtIndex:i] UTF8String]);
+            }
+        }
     }
     
     return matches;

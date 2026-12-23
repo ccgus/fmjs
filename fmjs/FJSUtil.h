@@ -14,6 +14,8 @@
 #define FJSTypeBigInt ((JSType)7)
 
 BOOL FJSCharEquals(const char *__s1, const char *__s2);
+BOOL FJSIsNaN(double d);
+double FJSNaN(void);
 BOOL FJSStringIsNumber(NSString *s);
 
 NSString *FJSStructNameFromRuntimeType(NSString *runtimeType);

@@ -250,6 +250,10 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
         
         _methodTypeDepth++;
         
+        if (_methodTypeDepth == 1 && [[attributeDict objectForKey:@"printf_format"] boolValue]) {
+            [_currentMethod setFormatArgument:@([[attributeDict objectForKey:@"index"] integerValue])];
+        }
+        
         // Hang on to the names of structs, since the runtime doesn't always have them. See FJSNamedStructType.
         if (_methodTypeDepth == 1 && [type hasPrefix:@"{"]) {
             
@@ -268,6 +272,9 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
         FJSSymbol *cfSym = [_cfTypeToSymbolLUT objectForKey:type];
         if (cfSym) {
             sym = cfSym;
+        }
+        else {
+            [sym setIsPrintfFormat:[[attributeDict objectForKey:@"printf_format"] boolValue]];
         }
         FMAssert(sym);
         if (sym) {
@@ -372,8 +379,8 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
 
 // ...and this reports a fatal error to the delegate. The parser will stop parsing.
 - (void)parser:(NSXMLParser *)parser parseErrorOccurred:(NSError *)parseError {
-    debug(@"parseError: '%@'", parseError);
-    assert(NO);
+    // The file might not even be ours. Keep what we were able to read of it.
+    NSLog(@"Could not parse bridgesupport: %@", parseError);
 }
 
 

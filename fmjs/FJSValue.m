@@ -1368,7 +1368,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return [[self numberFromCValue] boolValue];
     }
     
-    return _cValue.value.boolValue;
+    // Objects, classes, and structs are true in JavaScript.
+    return _cValue.value.pointerValue != NULL;
 }
 
 - (double)toDouble {
@@ -1381,7 +1382,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return [[self instance] doubleValue];
     }
     
-    if (_cValue.type == _C_PTR) {
+    if (_cValue.type == _C_PTR && ![[_symbol runtimeType] hasPrefix:@"^{C"]) {
         // We're probably pointing to a struct.
         double *d = _cValue.value.pointerValue;
         return d ? *d : 0;
@@ -1397,8 +1398,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return p->cValue.value.doubleValue;
     }
     
-    FMAssert(_cValue.type == _C_DBL);
-    return _cValue.value.doubleValue;
+    return FJSNaN(); // Dates, classes, structs, and functions. This is what JavaScript has for things which aren't numbers.
 }
 
 - (long long)toLongLong {
@@ -1421,7 +1421,10 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return [[self numberFromCValue] longLongValue];
     }
     
-    FMAssert(_cValue.type);
+    if ([self isInstance] || [self isClass] || [self isBlock] || [self isStruct]) {
+        return 0; // Not a number, and nobody wants our address.
+    }
+    
     return _cValue.value.longLongValue;
 }
 
@@ -1463,22 +1466,40 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     return &_cValue.value.pointerValue;
 }
 
+// Copies our struct out, as long as we are a struct and there's enough of it.
+- (BOOL)getStruct:(void *)location size:(size_t)size {
+    
+    if (_cValue.type != _C_STRUCT_B || !_cValue.value.pointerValue) {
+        NSLog(@"%@ isn't a struct", self);
+        return NO;
+    }
+    
+    size_t ourSize = _symbol ? [[FJSSymbol symbolForName:[_symbol structName]] structSize] : 0;
+    if (ourSize && ourSize < size) {
+        NSLog(@"%@ is too small of a struct", [_symbol runtimeType]);
+        return NO;
+    }
+    
+    memcpy(location, _cValue.value.pointerValue, size);
+    return YES;
+}
+
 - (CGPoint)toCGPoint {
-    FMAssert(_cValue.type == _C_STRUCT_B);
-    CGPoint *point = (CGPoint*)_cValue.value.pointerValue;
-    return *point;
+    CGPoint point = CGPointZero;
+    [self getStruct:&point size:sizeof(point)];
+    return point;
 }
 
 - (CGSize)toCGSize {
-    FMAssert(_cValue.type == _C_STRUCT_B);
-    CGSize size = *((CGSize*)_cValue.value.pointerValue);
+    CGSize size = CGSizeZero;
+    [self getStruct:&size size:sizeof(size)];
     return size;
 }
 
 - (CGRect)toCGRect {
-    FMAssert(_cValue.type == _C_STRUCT_B);
-    CGRect *rect = (CGRect*)_cValue.value.pointerValue;
-    return *rect;
+    CGRect rect = CGRectZero;
+    [self getStruct:&rect size:sizeof(rect)];
+    return rect;
 }
 
 - (nullable void*)structLocation {
@@ -1503,8 +1524,14 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         if ([self isInstance]) {
             
             id o = [self toObject];
+            id r = nil;
             
-            id r = [o valueForKey:key];
+            @try {
+                r = [o valueForKey:key];
+            }
+            @catch (NSException *e) {
+                return [FJSValue valueWithUndefinedInRuntime:_runtime]; // Same as you'd get for a JavaScript object.
+            }
             
             if (r) {
                 return [FJSValue valueWithInstance:(__bridge CFTypeRef _Nonnull)(r) inRuntime:_runtime];
@@ -1514,9 +1541,11 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             }
         }
         
-        FMAssert(NO);
+        if ([self isStruct] && [self structFieldNamed:key]) {
+            return [self valueFromStructFieldNamed:key];
+        }
         
-        return nil;
+        return [FJSValue valueWithUndefinedInRuntime:_runtime];
     }
     
     if (!JSValueIsObject([_runtime contextRef], _jsValRef)) {

@@ -40,4 +40,22 @@
     XCTAssertEqualObjects(r, @"var a = \"\";");
 }
 
+- (void)testUnfinishedScripts {
+    
+    // These all need to make it to JavaScriptCore, so it can say there's a syntax error.
+    for (NSString *script in @[@"foo(1; bar();", @"[foo bar", @"a];", @"a)", @"@", @"x @", @"@import", @"@import ", @"@import{", @"@import 5", @"a = \"\"\"b"]) {
+        XCTAssertEqualObjects([FJSCocoaScriptPreprocessor preprocessCode:script], script);
+    }
+}
+
+- (void)testTypesAreOnlyReplacedInDeclarations {
+    
+    NSString *r = [FJSCocoaScriptPreprocessor preprocessCode:@"id a = 1; int  b; CGFloat c = 2;"];
+    XCTAssertEqualObjects(r, @"var a = 1; var  b; var c = 2;");
+    
+    for (NSString *script in @[@"var o = {id: 5, float: 2};", @"o.id = 5;", @"o.id\nfoo", @"{ return id; }", @"b = id in o;"]) {
+        XCTAssertEqualObjects([FJSCocoaScriptPreprocessor preprocessCode:script], script);
+    }
+}
+
 @end

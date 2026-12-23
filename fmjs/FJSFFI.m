@@ -67,6 +67,15 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
         return coercedArgument;
     }
     
+    if ([argSymbol isPrintfFormat] && [[argSymbol runtimeType] hasPrefix:@"@"] && ([argument isJSNative] || [argument isInstance])) {
+        NSString *format = [argument toObject];
+        if ([format isKindOfClass:[NSString class]] && [format rangeOfString:@"%"].location != NSNotFound) {
+            FJSValue *coercedArgument = [FJSValue valueWithInstance:(__bridge CFTypeRef)FJSStringByEscapingFormat(format) inRuntime:_runtime];
+            [coercedArguments addObject:coercedArgument];
+            return coercedArgument;
+        }
+    }
+    
     // Wrapped strings should work anywhere a JavaScript string does. Otherwise the callee gets a pointer to the NSString as its SEL or char *.
     if ([self canConvertStringArgument:argument forSymbol:argSymbol]) {
         FJSValue *coercedArgument = [FJSValue valueWithString:[argument toObject] inRuntime:_runtime];
@@ -101,6 +110,66 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
     return FJSTypeEncodingIsNumeric([[argSymbol runtimeType] characterAtIndex:0]) && [[argument instance] isKindOfClass:[NSNumber class]];
 }
 
+// Is there something in here which NSInvocation and libffi don't know how to pass around? NSDecimal has bitfields: {?=b8b4b1b1b18[8S]}
+// NSMethodSignature gives up on those, and leaves us with a struct that has nothing in it: {?}
+static BOOL FJSTypeHasBitfields(NSString *runtimeType) {
+    
+    if (![runtimeType hasPrefix:@"{"]) {
+        return NO;
+    }
+    
+    if ([runtimeType rangeOfString:@"="].location == NSNotFound) {
+        return YES;
+    }
+    
+    NSString *withoutNames = FJSTypeByRemovingFieldNames(runtimeType);
+    withoutNames = [withoutNames stringByReplacingOccurrencesOfString:@"\\{[^={}]*=" withString:@"{" options:NSRegularExpressionSearch range:NSMakeRange(0, [withoutNames length])];
+    return [withoutNames rangeOfString:@"b[0-9]" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
+- (nullable NSString *)reasonMethodCantBeCalled:(FJSSymbol *)methodSymbol onObject:(id)object {
+    
+    BOOL hasBitfields = FJSTypeHasBitfields([[methodSymbol returnValue] runtimeType]);
+    for (FJSSymbol *argSymbol in [methodSymbol arguments]) {
+        hasBitfields = hasBitfields || FJSTypeHasBitfields([argSymbol runtimeType]);
+    }
+    
+    if (hasBitfields) {
+        return [NSString stringWithFormat:@"%@ uses a struct with bitfields in it, which can't be used from JavaScript.", [methodSymbol name]];
+    }
+    
+    // These look for a nil after the last object, and there isn't a way for us to give them one.
+    static NSSet *nilTerminated;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        nilTerminated = [NSSet setWithObjects:@"arrayWithObjects:", @"setWithObjects:", @"orderedSetWithObjects:", @"initWithObjects:", @"dictionaryWithObjectsAndKeys:", @"initWithObjectsAndKeys:", nil];
+    });
+    
+    if ([nilTerminated containsObject:[methodSymbol name]] && ![[_args firstObject] isNull] && ![[_args firstObject] isUndefined]) {
+        Class c = [object class];
+        if ([c isSubclassOfClass:[NSArray class]] || [c isSubclassOfClass:[NSSet class]] || [c isSubclassOfClass:[NSOrderedSet class]] || [c isSubclassOfClass:[NSDictionary class]]) {
+            return [NSString stringWithFormat:@"%@ takes a nil terminated list, which can't be done from JavaScript. Try passing an array or an object to something like arrayWithArray: or dictionaryWithDictionary: instead.", [methodSymbol name]];
+        }
+    }
+    
+    return nil;
+}
+
+// We can't pass along anything for the specifiers in a format to use, so "50% done" and "%@" need to be left as they are. "%%" is still a single %.
+static NSString *FJSStringByEscapingFormat(NSString *format) {
+    
+    NSMutableString *escaped = [NSMutableString string];
+    NSArray<NSString *> *parts = [format componentsSeparatedByString:@"%%"];
+    for (NSString *part in parts) {
+        if ([escaped length] || part != [parts firstObject]) {
+            [escaped appendString:@"%%"];
+        }
+        [escaped appendString:[part stringByReplacingOccurrencesOfString:@"%" withString:@"%%"]];
+    }
+    
+    return escaped;
+}
+
 - (BOOL)canConvertStringArgument:(FJSValue *)argument forSymbol:(FJSSymbol *)argSymbol {
     
     if ([[argSymbol runtimeType] length] != 1 || [argument isJSNative] || ![argument isInstance]) {
@@ -132,6 +201,17 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
     return type == _C_STRUCT_B || type == _C_SEL || type == _C_CHARPTR || FJSTypeEncodingIsNumeric(type);
 }
 
+// ^@, ^d, ^^{CFError}, and so on. Not ^v or ^{CFString=}, since an object is a fine thing to pass for those.
+static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
+    
+    if ([runtimeType length] < 2 || ![runtimeType hasPrefix:@"^"]) {
+        return NO;
+    }
+    
+    char type = [runtimeType characterAtIndex:1];
+    return type == _C_ID || type == _C_CLASS || type == _C_PTR || FJSTypeEncodingIsNumeric(type);
+}
+
 // This is on top of what checkArgumentsWithSymbol: does. It's separate because objects which implement doFJSFunction:… get to see their arguments no matter what they are.
 - (nullable NSString *)reasonArgumentsCantBePassed:(NSArray *)arguments toSymbol:(FJSSymbol *)functionSymbol {
     
@@ -146,6 +226,16 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
         
         if ([v isJSNative] && [[argSymbol runtimeType] hasPrefix:@"{"] && ![v isNull] && ![v isUndefined]) {
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got a JavaScript value when %@ was needed.", idx, [argSymbol runtimeType]];
+        }
+        
+        if ([[argSymbol runtimeType] hasPrefix:@"@?"] && ![v isBlock] && ![v isNull] && ![v isUndefined] && ![v isJSFunction] && !([v isInstance] && ![v isJSNative] && ![v instance])) {
+            // Whoever gets this is going to call it. (JavaScript functions aren't blocks either. FJSNativeObjectFromJSValue deals with those.)
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A block was needed.", idx];
+        }
+        
+        if (FJSTypeIsPointerToValue([argSymbol runtimeType]) && ![v isJSNative] && [v isInstance] && [v instance] && ![[v instance] isKindOfClass:[FJSPointer class]]) {
+            // Something like an NSError **, which would be written right on top of the object.
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got an object (%@) when a FJSPointer was needed for %@.", idx, NSStringFromClass([[v instance] class]), [argSymbol runtimeType]];
         }
         
         if ([self isObjectArgument:v incompatibleWithSymbol:argSymbol] && ![self canConvertStringArgument:v forSymbol:argSymbol] && ![self canUnboxArgument:v forSymbol:argSymbol]) {
@@ -216,6 +306,12 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
             // The method was looked up on one object, and then called on another.
             NSString *reason = [NSString stringWithFormat:@"%@ does not have a method named %@.", NSStringFromClass([object class]), methodName];
             [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+            return [FJSValue valueWithUndefinedInRuntime:_runtime];
+        }
+        
+        NSString *cantCallReason = [self reasonMethodCantBeCalled:functionSymbol onObject:object];
+        if (cantCallReason) {
+            [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:cantCallReason userInfo:nil]];
             return [FJSValue valueWithUndefinedInRuntime:_runtime];
         }
         
@@ -607,7 +703,12 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
     
     ffi_type *returnType = returnValue ? [returnValue FFIType] : &ffi_type_void;
     
-    ffi_status prep_status = ffi_prep_cif(&cif, FFI_DEFAULT_ABI, ffiArgumentCount, returnType, ffiArgs);
+    BOOL knowsAllTypes = returnType != NULL;
+    for (unsigned int idx = 0; idx < ffiArgumentCount; idx++) {
+        knowsAllTypes = knowsAllTypes && ffiArgs[idx];
+    }
+    
+    ffi_status prep_status = knowsAllTypes ? ffi_prep_cif(&cif, FFI_DEFAULT_ABI, ffiArgumentCount, returnType, ffiArgs) : FFI_BAD_TYPEDEF;
     
     // Call
     if (prep_status == FFI_OK) {
@@ -626,6 +727,12 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
         }
         
         //[FJSFFI describeFFIType:returnType];
+    }
+    else {
+        NSString *reason = [NSString stringWithFormat:@"%@ uses a type which can't be used from JavaScript.", [_f isBlock] ? @"The block" : [functionSymbol name]];
+        [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+        [returnValue forgetReturnedValue];
+        returnValue = [FJSValue valueWithUndefinedInRuntime:_runtime];
     }
     
     if (ffiArgumentCount > 0) {
@@ -688,50 +795,137 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
     return nil;
 }
 
-+ (NSArray *)ffiElementsForTokenizer:(FJSTDTokenizer*)tokenizer {
+// Moves past whatever is in between a pair of brackets, including the brackets.
+static const char *FJSSkipBrackets(const char *s, char open, char close) {
+    
+    int depth = 0;
+    for (; *s; s++) {
+        if (*s == open) {
+            depth++;
+        }
+        else if (*s == close && --depth == 0) {
+            return s + 1;
+        }
+    }
+    
+    return s;
+}
+
+// Moves past a single type. We don't care what's on the other end of a pointer, just where it stops.
+static const char *FJSSkipType(const char *s) {
+    
+    while (*s && strchr("^rnNoORVA", *s)) {
+        s++;
+    }
+    
+    switch (*s) {
+        case '\0':          return s;
+        case _C_STRUCT_B:   return FJSSkipBrackets(s, _C_STRUCT_B, _C_STRUCT_E);
+        case _C_UNION_B:    return FJSSkipBrackets(s, _C_UNION_B, _C_UNION_E);
+        case _C_ARY_B:      return FJSSkipBrackets(s, _C_ARY_B, _C_ARY_E);
+        case _C_ID: {
+            s++;
+            if (*s == '?') { // A block.
+                return s + 1;
+            }
+            
+            // This could be the name of the class (@"NSString"), or the name of the next field. A type always comes after a field's name.
+            const char *end = *s == '"' ? strchr(s + 1, '"') : NULL;
+            if (end && (end[1] == '"' || end[1] == _C_STRUCT_E)) {
+                return end + 1;
+            }
+            return s;
+        }
+        case _C_BFLD: {
+            s++;
+            while (isdigit(*s)) {
+                s++;
+            }
+            return s;
+        }
+    }
+    
+    return s + 1;
+}
+
+// Returns the types of the fields, with arrays for the structs in a struct. Returns nil if there's something in it that libffi can't deal with.
++ (nullable NSArray *)ffiElementsForStructEncoding:(const char *)s end:(const char **)outEnd {
     
     // {CGRect={CGPoint=dd}{CGSize=dd}}
     // {_NSRange=QQ}
-
-    FJSTDToken *tok = [tokenizer nextToken]; // name of struct.
-    FMAssert(![tok isSymbol]);
-    if ([tok isSymbol]) {
-        return nil;
+    // {NSHashTableCallBacks=^?^?^?^?^?}
+    
+    const char *end = FJSSkipBrackets(s, _C_STRUCT_B, _C_STRUCT_E);
+    if (outEnd) {
+        *outEnd = end;
     }
     
-    
-    tok = [tokenizer nextToken]; // =
-    FMAssert([tok isSymbol]);
-    if (![tok isSymbol]) {
-        return nil;
+    while (s < end && *s != '=') { // Move past the name.
+        s++;
     }
-    
-    // Alright, now we're in the meat of the thing.
     
     NSMutableArray *elements = [NSMutableArray array];
     
-    while ((tok = [tokenizer nextToken]) != [FJSTDToken EOFToken]) {
-        
-        if ([tok isSymbol]) {
-            if ([[tok stringValue] isEqualToString:@"{"]){
-                // structs in structs!
-                [elements addObject:[self ffiElementsForTokenizer:tokenizer]];
-            }
-            else if ([[tok stringValue] isEqualToString:@"}"]) {
-                // End of our struct, we'll be returning now, right?
-                return elements;
-            }
-        }
-        else {
-            
-            const char *s = [[tok stringValue] UTF8String];
-            for (size_t idx = 0; idx < strlen(s); idx++) {
-                [elements addObject:[NSString stringWithFormat:@"%c", s[idx]]];
-            }
-        }
+    if (s < end) {
+        s++;
     }
     
-    return elements;
+    while (s < end && *s != _C_STRUCT_E) {
+        
+        if (*s == '"') { // The name of a field.
+            const char *nameEnd = strchr(s + 1, '"');
+            if (!nameEnd) {
+                return nil;
+            }
+            s = nameEnd + 1;
+            continue;
+        }
+        
+        if (strchr("rnNoORVA", *s)) {
+            s++;
+            continue;
+        }
+        
+        if (*s == _C_STRUCT_B) { // structs in structs!
+            NSArray *nested = [self ffiElementsForStructEncoding:s end:&s];
+            if (!nested) {
+                return nil;
+            }
+            [elements addObject:nested];
+            continue;
+        }
+        
+        if (*s == _C_ARY_B) { // [8S]. libffi doesn't have arrays, but it's the same thing as having that many fields.
+            
+            const char *arrayEnd = FJSSkipBrackets(s, _C_ARY_B, _C_ARY_E);
+            char *type = NULL;
+            unsigned long count = strtoul(s + 1, &type, 10);
+            
+            NSString *single = [[NSString alloc] initWithBytes:type length:(arrayEnd - type) encoding:NSUTF8StringEncoding];
+            single = [NSString stringWithFormat:@"{?=%@}", [single hasSuffix:@"]"] ? [single substringToIndex:[single length] - 1] : single];
+            
+            NSArray *arrayElements = count <= 1024 ? [self ffiElementsForStructEncoding:[single UTF8String] end:NULL] : nil;
+            if (!arrayElements) {
+                return nil;
+            }
+            
+            for (unsigned long idx = 0; idx < count; idx++) {
+                [elements addObjectsFromArray:arrayElements];
+            }
+            
+            s = arrayEnd;
+            continue;
+        }
+        
+        if (*s != _C_PTR && !strchr("@#:*", *s) && !FJSTypeEncodingIsNumeric(*s)) { // Unions, bitfields, long doubles.
+            return nil;
+        }
+        
+        [elements addObject:[NSString stringWithFormat:@"%c", *s]];
+        s = FJSSkipType(s);
+    }
+    
+    return [elements count] ? elements : nil;
 }
 
 + (ffi_type *)ffiTypeForArrayEncoding:(NSArray*)encodings {
@@ -795,18 +989,10 @@ static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
     
     @synchronized (self) {
         
-        FJSTDTokenizer *tokenizer  = [FJSTDTokenizer tokenizerWithString:structEncoding];
-        FJSTDToken *tok            = [tokenizer nextToken];
-#ifdef DEBUG
-        NSString *sv               = [tok stringValue];
-        FMAssert([sv isEqualToString:@"{"]);
-#endif
-        
-        NSArray *elements = [self ffiElementsForTokenizer:tokenizer];
-        
-        while ((tok = [tokenizer nextToken]) != [FJSTDToken EOFToken]) {
-            (void)tok; // to keep clang-sa quiet.
-            // debug(@"remaining in structure, being ignored: '%@'", [tok stringValue]);
+        NSArray *elements = [self ffiElementsForStructEncoding:[structEncoding UTF8String] end:NULL];
+        if (!elements) {
+            NSLog(@"Can't make a libffi type for %@", structEncoding);
+            return nil;
         }
         
         type = [self ffiTypeForArrayEncoding:elements];

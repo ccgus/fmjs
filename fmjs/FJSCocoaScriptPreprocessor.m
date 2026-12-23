@@ -24,8 +24,8 @@
     
     while (![scanner isAtEnd]) {
         
-        NSString *into;
-        NSString *quot;
+        NSString *into = nil;
+        NSString *quot = nil;
         
         if ([scanner scanUpToString:tok intoString:&into]) {
             [ret appendString:into];
@@ -55,6 +55,13 @@
                 NSString *line = [lines objectAtIndex:i];
                 line = [line stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
                 [ret appendFormat:@"%@\"", line];
+            }
+            else {
+                // There's no end to it. Put it back, so that it's a syntax error.
+                [ret appendString:tok];
+                if (quot) {
+                    [ret appendString:quot];
+                }
             }
         }
     }
@@ -86,7 +93,9 @@
             }
             else {
                 [buffer appendString:[tok stringValue]];
-                [buffer appendString:[nextToken stringValue]];
+                if (nextToken != eof) {
+                    [buffer appendString:[nextToken stringValue]];
+                }
             }
         }
         else {
@@ -124,6 +133,29 @@
     return type;
 }
 
+// "id foo" and "int foo" are declarations. "{ id : 5 }", "foo.id", "return id;", and "id in foo" are not.
++ (BOOL)isDeclarationWithTypeAtIndex:(NSUInteger)idx inTokens:(NSArray<FJSTDToken*> *)tokens {
+    
+    for (NSUInteger i = idx; i > 0; i--) {
+        FJSTDToken *previous = tokens[i - 1];
+        if (![previous isWhitespace] && ![previous isComment]) {
+            if ([[previous stringValue] isEqualToString:@"."]) {
+                return NO;
+            }
+            break;
+        }
+    }
+    
+    for (NSUInteger i = idx + 1; i < [tokens count]; i++) {
+        FJSTDToken *next = tokens[i];
+        if (![next isWhitespace] && ![next isComment]) {
+            return [next isWord] && ![@[@"in", @"of", @"instanceof"] containsObject:[next stringValue]];
+        }
+    }
+    
+    return NO;
+}
+
 + (NSString*)preprocessForObjCMessagesToJS:(NSString*)sourceString {
     
     NSMutableString *buffer = [NSMutableString string];
@@ -137,7 +169,14 @@
     
     FJSTPSymbolGroup *currentGroup   = nil;
     
+    NSMutableArray<FJSTDToken*> *tokens = [NSMutableArray array];
     while ((tok = [tokenizer nextToken]) != eof) {
+        [tokens addObject:tok];
+    }
+    
+    for (NSUInteger idx = 0; idx < [tokens count]; idx++) {
+        
+        tok = tokens[idx];
         
         // debug(@"tok: '%@' %d", [tok description], tok.word);
         
@@ -149,6 +188,11 @@
             currentGroup                = nextGroup;
         }
         else if ([tok isSymbol] && [self isCloseSymbol:tok.stringValue]) {
+            
+            if (!currentGroup) {
+                [buffer appendString:[tok stringValue]]; // There's one too many of these. Leave it in, so that it's a syntax error.
+                continue;
+            }
             
             if (currentGroup.parent) {
                 [currentGroup.parent addSymbol:currentGroup];
@@ -169,11 +213,20 @@
             
             NSString *s = [tok stringValue];
             
-            s = [self fixTypeToVar:s];
+            if ([self isDeclarationWithTypeAtIndex:idx inTokens:tokens]) {
+                s = [self fixTypeToVar:s];
+            }
             
             [buffer appendString:s];
         }
     }
+    
+    // Anything still open is missing its ] or ). Put it back the way it was, so we get a syntax error instead of losing the rest of the script.
+    NSString *unclosed = @"";
+    for (; currentGroup; currentGroup = currentGroup.parent) {
+        unclosed = [[currentGroup unclosedDescription] stringByAppendingString:unclosed];
+    }
+    [buffer appendString:unclosed];
     
     return buffer;
 }
@@ -210,8 +263,22 @@
                 if ([tok isWord] && [[tok stringValue] isEqualToString:@"import"]) {
                     // OK, big assumptions here.  We're going to get some whitespace, adn then a quote, and then a newline.  And that's it.
                     
-                    [tokenizer nextToken]; // the space
-                    NSString *pathInQuotes = [[tokenizer nextToken] stringValue];
+                    FJSTDToken *spaceToken = [tokenizer nextToken];
+                    FJSTDToken *pathToken = [spaceToken isWhitespace] ? [tokenizer nextToken] : spaceToken;
+                    NSString *pathInQuotes = [pathToken stringValue];
+                    
+                    if (![pathToken isQuotedString] || [pathInQuotes length] < 2) {
+                        // Leave it alone, and JSC can complain about it.
+                        [buffer appendString:@"@import"];
+                        if ([spaceToken isWhitespace]) {
+                            [buffer appendString:[spaceToken stringValue]];
+                        }
+                        if (pathToken == eof) {
+                            break;
+                        }
+                        [buffer appendString:pathInQuotes];
+                        continue;
+                    }
                     
                     NSString *path = [[pathInQuotes substringWithRange:NSMakeRange(1, [pathInQuotes length]-2)] stringByExpandingTildeInPath];
                     NSURL *importURL = nil;
@@ -254,6 +321,10 @@
             [buffer appendString:[tok stringValue]];
             
         }
+    }
+    
+    if (lastWasAtSym) {
+        [buffer appendString:@"@"];
     }
     
     
@@ -308,6 +379,10 @@
     else {
         [_args addObject:aSymbol];
     }
+}
+
+- (NSString*)unclosedDescription {
+    return [NSString stringWithFormat:@"%C%@", _openSymbol, [_args componentsJoinedByString:@""]];
 }
 
 - (int)nonWhitespaceCountInArray:(NSArray*)ar {

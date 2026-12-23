@@ -17,6 +17,20 @@ BOOL FJSCharEquals(const char *__s1, const char *__s2) {
     return (strcmp(__s1, __s2) == 0);
 }
 
+// Release builds use fast math, which lets the compiler assume that there's no such thing as NaN, and isnan() turns into NO. So look at the bits.
+BOOL FJSIsNaN(double d) {
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    return (bits & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL;
+}
+
+double FJSNaN(void) {
+    uint64_t bits = 0x7FF8000000000000ULL;
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
 BOOL FJSStringIsNumber(NSString *ns) {
     
     // return [[NSString stringWithFormat:@"%ld", [s integerValue]] isEqualToString:s];
@@ -74,7 +88,11 @@ NSString *FJSStructNameFromRuntimeType(NSString *runtimeType) {
 typedef struct FJSConversionParent {
     JSObjectRef object;
     const struct FJSConversionParent *parent;
+    NSUInteger depth;
 } FJSConversionParent;
+
+// Way more than anyone needs, and not so much that we (or whoever calls -description on the result) run out of stack.
+#define FJSMaximumConversionDepth 1000
 
 static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typeEncoding, JSContextRef context, const FJSConversionParent *parent);
 
@@ -91,7 +109,7 @@ static BOOL FJSIsBeingConverted(JSValueRef jsValue, const FJSConversionParent *p
 
 static NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx, const FJSConversionParent *parent) {
     
-    FJSConversionParent current = { arrayValue, parent };
+    FJSConversionParent current = { arrayValue, parent, parent ? parent->depth + 1 : 0 };
     
     JSValueRef exception = NULL;
     JSStringRef lengthJS = JSStringCreateWithUTF8CString("length");
@@ -130,7 +148,7 @@ static NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef 
 
 static NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef context, const FJSConversionParent *parent) {
     
-    FJSConversionParent current = { jsObject, parent };
+    FJSConversionParent current = { jsObject, parent, parent ? parent->depth + 1 : 0 };
     JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(context, jsObject);
     NSUInteger length = JSPropertyNameArrayGetCount(names);
     
@@ -170,7 +188,7 @@ static NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSCon
 // give you NSUIntegerMax, same as it does in C.
 static unsigned long long FJSUnsignedFromDouble(double d) {
     
-    if (isnan(d)) {
+    if (FJSIsNaN(d)) {
         return 0;
     }
     
@@ -235,6 +253,11 @@ static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typ
             }
             
             
+            
+            if (parent && parent->depth >= FJSMaximumConversionDepth) {
+                NSLog(@"Not converting an object which is nested more than %d levels deep", FJSMaximumConversionDepth);
+                return nil;
+            }
             
             BOOL isFunction = JSObjectIsFunction(context, jsObject);
             
@@ -329,7 +352,7 @@ static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typ
         //FMAssert(JSValueIsNumber(context, jsValue)); // See testStringToNumber
         double d = JSValueToNumber(context, jsValue, NULL);
         
-        if (isnan(d)) {
+        if (FJSIsNaN(d)) {
             printf("Warning: cast overflow prevented in FJSNativeObjectFromJSValue. Returning 0 for long long\n");
             return @(0);
         }

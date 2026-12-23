@@ -45,6 +45,8 @@
     sym->_instanceMethods = _instanceMethods;
     sym->_returnValue = _returnValue;
     sym->_bridgeStructTypes = _bridgeStructTypes;
+    sym->_formatArgument = _formatArgument;
+    sym->_isPrintfFormat = _isPrintfFormat;
     sym->_isClassMethod = _isClassMethod;
     sym->_isCFType = _isCFType;
     sym->_cfTypeReturnsRetained = _cfTypeReturnsRetained;
@@ -377,6 +379,23 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
     }
 }
 
+// Is this argument a printf style format? The runtime doesn't know about these, but bridgesupport does.
+static BOOL FJSIsPrintfFormat(Class c, SEL selector, BOOL isClassMethod, NSInteger index) {
+    
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        
+        FJSSymbol *classSymbol = [FJSSymbol symbolForName:NSStringFromClass(k)];
+        
+        for (FJSSymbol *method in isClassMethod ? [classSymbol classMethods] : [classSymbol instanceMethods]) {
+            if ([method formatArgument] && [method selector] == selector) {
+                return [[method formatArgument] integerValue] == index;
+            }
+        }
+    }
+    
+    return NO;
+}
+
 // The runtime encodes typedef'd structs without a tag as {?=qqq}, but bridgesupport knows their names. If the bridgesupport
 // entry for this method names the struct, and its fields match the encoding, return a type with the name in it
 // ({NSOperatingSystemVersion=qqq}) so the fields can be looked up. Otherwise, return the type unchanged.
@@ -515,6 +534,7 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
             
             FJSSymbol *argument = [FJSSymbol new];
             [argument setRuntimeType:FJSNamedStructType([NSString stringWithFormat:@"%s", [methodSignature getArgumentTypeAtIndex:idx]], c, selector, isClassMethod, (NSInteger)idx - 2)];
+            [argument setIsPrintfFormat:FJSIsPrintfFormat(c, selector, isClassMethod, (NSInteger)idx - 2)];
             [[methodSymbol arguments] addObject:argument];
         }
         

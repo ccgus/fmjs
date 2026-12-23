@@ -42,6 +42,11 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
 @end
 
 
+// -[NSString UTF8String] is NULL for a nil string, or for one with half of a surrogate pair in it, and JSC doesn't want to see that.
+static JSStringRef FJSCreateJSString(NSString *string) {
+    return JSStringCreateWithCFString((__bridge CFStringRef)(string ? string : @""));
+}
+
 @implementation FJSRuntime
 
 
@@ -196,7 +201,12 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
         
         [self removeRuntimeValueWithName:@"console"];
         
-        for (NSString *name in [_runtimeObjectNames copy]) {
+        NSSet *names = nil;
+        @synchronized (_runtimeObjectNames) {
+            names = [_runtimeObjectNames copy];
+        }
+        
+        for (NSString *name in names) {
             [self removeRuntimeValueWithName:name];
         }
         
@@ -369,7 +379,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
     
     [self dispatchOnQueue:^{
         JSValueRef exception = nil;
-        JSStringRef jsFunctionName = JSStringCreateWithUTF8CString([name UTF8String]);
+        JSStringRef jsFunctionName = FJSCreateJSString(name);
         JSValueRef jsFunctionValue = JSObjectGetProperty(self->_jsContext, JSContextGetGlobalObject(self->_jsContext), jsFunctionName, &exception);
         JSStringRelease(jsFunctionName);
         JSObjectRef jsFunction = (jsFunctionValue && JSValueIsObject(self->_jsContext, jsFunctionValue)) ? JSValueToObject(self->_jsContext, jsFunctionValue, NULL) : NULL;
@@ -384,7 +394,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
     JSValueRef exception = NULL;
     
     // Get function as property of global object
-    JSStringRef jsFunctionName = JSStringCreateWithUTF8CString([name UTF8String]);
+    JSStringRef jsFunctionName = FJSCreateJSString(name);
     JSValueRef jsFunctionValue = JSObjectGetProperty(self->_jsContext, JSContextGetGlobalObject(self->_jsContext), jsFunctionName, &exception);
     JSStringRelease(jsFunctionName);
     
@@ -482,12 +492,15 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
     
     [self dispatchOnQueue:^{
         JSValueRef exception = NULL;
-        JSStringRef jsName = JSStringCreateWithUTF8CString([name UTF8String]);
+        JSStringRef jsName = FJSCreateJSString(name);
         JSObjectDeleteProperty(self->_jsContext, jsObject, jsName, &exception);
         JSStringRelease(jsName);
         
         [self reportPossibleJSException:exception];
-        [[self runtimeObjectNames] removeObject:name];
+        // dispatchOnQueue: lets other threads in while a script is running, so this can happen on more than one at a time.
+        @synchronized (self->_runtimeObjectNames) {
+            [self->_runtimeObjectNames removeObject:name ? name : @""];
+        }
     }];
 }
 
@@ -502,7 +515,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
     [self dispatchOnQueue: ^{
         JSValueRef exception = NULL;
         
-        JSStringRef jsName = JSStringCreateWithUTF8CString([name UTF8String]);
+        JSStringRef jsName = FJSCreateJSString(name);
         JSValueRef jsValue = JSObjectGetProperty([self contextRef], jsObject, jsName, &exception);
         JSStringRelease(jsName);
         
@@ -533,6 +546,19 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
         return;
     }
     
+    if (!_jsContext) {
+        NSLog(@"Can't set '%@' after the runtime has been shut down", name);
+        return;
+    }
+    
+    if ([object isKindOfClass:[FJSValue class]] && [(FJSValue *)object runtime] && [(FJSValue *)object runtime] != self && ![(FJSValue *)object isStruct]) {
+        // JavaScript values can't be shared between runtimes, but what's inside of them can be.
+        object = [(FJSValue *)object toObject];
+        if (!object) {
+            object = [FJSValue valueWithNullInRuntime:self];
+        }
+    }
+    
     
     FJSValue *value = nil;
     
@@ -558,14 +584,16 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
         FMAssert(jsValue);
         
         JSValueRef exception = NULL;
-        JSStringRef jsName = JSStringCreateWithUTF8CString([name UTF8String]);
+        JSStringRef jsName = FJSCreateJSString(name);
         JSObjectSetProperty([self contextRef], jsObject, jsName, jsValue, kJSPropertyAttributeNone, &exception);
         JSStringRelease(jsName);
         
         // FIXME: is [[self runtimeObjectNames] addObject:name]; is completely worthless now with the inJSObject:(JSObjectRef)jsObject param. Do we need to keep a map of things to kill based on the FJSValue we're setting these things on? The second part of the testRuntimeObjectDealoc test implies we don't. Should we store them in the FJSValue?"
         
         if (!exception) {
-            [[self runtimeObjectNames] addObject:name];
+            @synchronized (self->_runtimeObjectNames) {
+                [self->_runtimeObjectNames addObject:name ? name : @""];
+            }
         }
         
         [self reportPossibleJSException:exception];
@@ -616,7 +644,7 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
 
 - (FJSValue*)evaluateNoQueue:(NSString *)script withSourceURL:(nullable NSURL *)sourceURL {
     
-    _evaluatingScript = script;
+    [self setEvaluatingScript:script];
     
     [self pushAsCurrentFJS];
     
@@ -667,7 +695,7 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
     
     [self popAsCurrentFJS];
     
-    _evaluatingScript = nil;
+    [self setEvaluatingScript:nil];
     
     return returnValue;
 }
@@ -858,7 +886,7 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
     NSFileManager *fileManager = [NSFileManager defaultManager];
     BOOL isRelative = [module hasPrefix: @"."];
     NSString *modulePath = [module stringByStandardizingPath];
-    NSURL *moduleURL = isRelative ? [NSURL URLWithString:modulePath relativeToURL:currentURL] : [NSURL fileURLWithPath:modulePath];
+    NSURL *moduleURL = isRelative ? [NSURL fileURLWithPath:modulePath relativeToURL:currentURL] : [NSURL fileURLWithPath:modulePath];
     
     if (moduleURL == nil) {
         return nil;
@@ -884,9 +912,12 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
                     NSString *packagePath = [moduleURL.path stringByStandardizingPath];
                     NSString *mainPath = [[packagePath stringByAppendingPathComponent:main] stringByStandardizingPath];
                     
-                    // A main of "." is the package itself, which would have us looking it up forever. That's index.js.
-                    if (![mainPath isEqualToString:packagePath]) {
-                        return [self resolveModule:mainPath currentURL:currentURL isRequiringCoreModule:isRequiringCore];
+                    // Same as node: main is a file, a file without its extension, or a directory with an index.js in it. If that directory has
+                    // its own package.json it isn't looked at, otherwise two of them pointing at each other would have us going around forever.
+                    for (NSString *path in @[mainPath, [mainPath stringByAppendingString:@".js"], [mainPath stringByAppendingPathComponent:@"index.js"]]) {
+                        if ([fileManager fileExistsAtPath:path isDirectory:&isDir] && !isDir) {
+                            return [NSURL fileURLWithPath:path];
+                        }
                     }
                 }
             }

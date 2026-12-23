@@ -266,9 +266,7 @@ static JSValueRef FJSToJSON(JSContextRef ctx, JSObjectRef function, JSObjectRef 
         return JSValueMakeNull(ctx);
     }
     
-    FMAssert([objectUnwrapped isKindOfClass:[NSArray class]] || [objectUnwrapped isKindOfClass:[NSDictionary class]]);
-    
-    
+    // toJSON can be called on anything, so isValidJSONObject: gets to decide.
     if (![NSJSONSerialization isValidJSONObject:objectUnwrapped]) {
         
         NSString *reason = [NSString stringWithFormat:@"Could not convert object to JSON: %@", objectUnwrapped];

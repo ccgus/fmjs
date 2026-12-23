@@ -56,7 +56,7 @@ int main(int argc, const char * argv[]) {
             while (idx < argc) {
                 const char * arg = argv[idx++];
                 NSString *string = [NSString stringWithUTF8String:arg];
-                [arguments addObject:string];
+                [arguments addObject:string ? string : [NSString stringWithCString:arg encoding:NSISOLatin1StringEncoding]]; // It might not be UTF-8.
             }
         }
         

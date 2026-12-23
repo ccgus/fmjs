@@ -35,8 +35,8 @@
 
 + (id)pointerWithValue:(FJSValue*)v inFJSRuntime:(FJSRuntime*)rt {
     
-    if ([v isJSNative]) {
-        // There's no C memory behind a JavaScript value for us to point to.
+    if ([v isJSNative] || ![v cValue].type) { // Functions and methods don't have a type.
+        // There's no C memory behind one of these for us to point to.
         [rt reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:@"FJSPointer.pointerWithValue() needs a native value, like a struct." userInfo:nil]];
         return [FJSValue valueWithNullInRuntime:rt];
     }

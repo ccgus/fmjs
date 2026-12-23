@@ -30,6 +30,7 @@
 @property (retain) NSMutableArray *args;
 @property (retain) FJSTPSymbolGroup *parent;
 
+- (NSString*)unclosedDescription;
 - (void)addSymbol:(id)aSymbol;
 
 @end

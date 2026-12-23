@@ -3066,6 +3066,191 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     });
 }
 
+- (void)testDeeplyNestedObjects {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    id o = [[runtime evaluateScript:@"var a = {}; for (var i = 0; i < 200000; i++) { a = { a : a }; } a;"] toObject];
+    XCTAssert([o isKindOfClass:[NSDictionary class]]);
+    
+    o = [[runtime evaluateScript:@"var a = [5]; for (var i = 0; i < 500; i++) { a = [a]; } a;"] toObject];
+    for (int i = 0; i < 500; i++) {
+        o = [o firstObject];
+    }
+    XCTAssertEqualObjects(o, @[@5]);
+    
+    [runtime evaluateScript:@"a = null;"];
+    [runtime shutdown];
+}
+
+- (void)testCallsWhichCantBeMade {
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    
+    NSUInteger count = 0;
+    for (NSString *script in @[@"NSDecimalNumber.one().decimalValue()",
+                               @"NSDecimalNumber.decimalNumberWithDecimal(null)",
+                               @"NSArray.arrayWithObjects('a')",
+                               @"NSSet.setWithObjects('a')",
+                               @"NSDictionary.dictionaryWithObjectsAndKeys('a')",
+                               @"NSArray.arrayWithObject(1).enumerateObjectsUsingBlock(5)",
+                               @"NSArray.arrayWithObject(1).enumerateObjectsUsingBlock('abc')",
+                               @"NSArray.arrayWithObject(1).enumerateObjectsUsingBlock(NSDate.date())",
+                               @"NSFileManager.defaultManager().contentsOfDirectoryAtPath_error('/nope', NSDate.date())",
+                               @"FJSPointer.pointerWithValue(NSLog)"]) {
+        [runtime evaluateScript:script];
+        count++;
+        XCTAssertEqual([exceptions count], count, @"%@", script);
+    }
+    
+    // It's fine to not care about the error.
+    [runtime evaluateScript:@"NSFileManager.defaultManager().contentsOfDirectoryAtPath_error('/nope', null)"];
+    XCTAssertEqual([exceptions count], count);
+    
+    [runtime shutdown];
+}
+
+- (void)testFormatStrings {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    // There's no way to pass anything along for the %@ to use.
+    XCTAssertEqualObjects([[runtime evaluateScript:@"NSString.stringWithFormat('%@ 50% %d 100%%')"] toObject], @"%@ 50% %d 100%");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"NSString.stringWithFormat(NSString.stringWithString('%s'))"] toObject], @"%s");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"NSString.alloc().initWithFormat('%@')"] toObject], @"%@");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"NSString.stringWithString('%@')"] toObject], @"%@");
+    
+    [runtime shutdown];
+}
+
+- (void)testStructsWithPointersInThem {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    // NSHashTableCallBacks is a bunch of function pointers.
+    XCTAssertEqual([[runtime evaluateScript:@"NSCountHashTable(NSCreateHashTable(NSObjectHashCallBacks, 0));"] toInt], 0);
+    XCTAssertEqual([[runtime evaluateScript:@"NSCountMapTable(NSCreateMapTable(NSObjectMapKeyCallBacks, NSObjectMapValueCallBacks, 0));"] toInt], 0);
+    
+    [runtime shutdown];
+}
+
+- (void)testValuesOfTheWrongType {
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    
+    @autoreleasepool {
+        XCTAssert(CGRectEqualToRect([[runtime evaluateScript:@"5"] toCGRect], CGRectZero));
+        XCTAssert(CGPointEqualToPoint([[runtime evaluateScript:@"undefined"] toCGPoint], CGPointZero));
+        XCTAssert(CGRectEqualToRect([[runtime evaluateScript:@"CGSizeMake(1, 2)"] toCGRect], CGRectZero)); // Too small.
+        XCTAssert(CGRectEqualToRect([[runtime evaluateScript:@"CGRectMake(1, 2, 3, 4)"] toCGRect], CGRectMake(1, 2, 3, 4)));
+        
+        XCTAssert([[runtime evaluateScript:@"NSDate"][@"nope"] isUndefined]);
+        XCTAssert([[runtime evaluateScript:@"NSDate.date()"][@"nope"] isUndefined]);
+        XCTAssertEqual([[runtime evaluateScript:@"CGSizeMake(1, 2)"][@"height"] toInt], 2);
+        
+        XCTAssertEqualObjects([[runtime evaluateScript:@"var r = CGRectMake(1, 2, 3, 4); r.size.width = NSDate.date(); isNaN(r.size.width)"] toObject], @YES);
+        XCTAssertEqual([exceptions count], 0);
+        
+        [runtime evaluateScript:@"r = null; NSArray.array().toJSON.call({}, 1);"];
+        XCTAssertEqual([exceptions count], 1);
+    }
+    
+    [runtime shutdown];
+}
+
+- (void)testStrangeNames {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    unichar half = 0xD83D; // UTF8String is NULL for this.
+    NSString *name = [NSString stringWithCharacters:&half length:1];
+    
+    runtime[name] = @5;
+    XCTAssertEqual([runtime[name] toInt], 5);
+    runtime[name] = nil;
+    
+    NSString *nilName = nil;
+    XCTAssertFalse([runtime hasFunctionNamed:name]);
+    XCTAssertFalse([runtime hasFunctionNamed:nilName]);
+    
+    [runtime shutdown];
+    
+    runtime[@"tooLate"] = @5; // This just needs to not crash.
+}
+
+- (void)testValueFromAnotherRuntime {
+    
+    FJSRuntime *one = [self runtimeFailingOnExceptions];
+    FJSRuntime *two = [self runtimeFailingOnExceptions];
+    
+    two[@"o"] = [one evaluateScript:@"({ x : 5 })"];
+    [one shutdown];
+    
+    XCTAssertEqual([[two evaluateScript:@"o.x"] toInt], 5);
+    
+    two[@"o"] = nil;
+    [two shutdown];
+}
+
+- (void)testSettingValuesFromMultipleThreads {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    dispatch_apply(8, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^(size_t thread) {
+        @autoreleasepool {
+            for (int i = 0; i < 200; i++) {
+                NSString *name = [NSString stringWithFormat:@"v%zu_%d", thread, i % 10];
+                runtime[name] = @(i);
+                runtime[name] = nil;
+            }
+        }
+    });
+    
+    [runtime shutdown];
+}
+
+- (void)testMorePackageMains {
+    
+    NSString *dir = [self writeModules:@{
+        @"a/package.json":       @"{\"main\": \"../b\"}",
+        @"b/package.json":       @"{\"main\": \"../a\"}",
+        @"noext/package.json":   @"{\"main\": \"lib/main\"}",
+        @"noext/lib/main.js":    @"module.exports = 'noext';",
+        @"folder/package.json":  @"{\"main\": \"lib\"}",
+        @"folder/lib/index.js":  @"module.exports = 'folder';",
+        @"start.js":             @"module.exports = require('./100% #1?.js');",
+        @"100% #1?.js":          @"module.exports = 'odd';",
+    }];
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    runtime[@"dir"] = dir;
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/noext')"] toObject], @"noext");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/folder')"] toObject], @"folder");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/start')"] toObject], @"odd");
+    XCTAssertEqual([exceptions count], 0);
+    
+    [runtime evaluateScript:@"require(dir + '/a'); null;"]; // These point at each other. It just needs to give up.
+    
+    [runtime shutdown];
+}
+
+- (void)testDataFromArrayBuffer {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    @autoreleasepool {
+        const char bytes[] = {1, 2, 3};
+        XCTAssertEqualObjects([[runtime evaluateScript:@"NSData.dataFromTypedArray(new Uint8Array([1, 2, 3]).buffer)"] toObject], [NSData dataWithBytes:bytes length:3]);
+        XCTAssertEqual([[runtime evaluateScript:@"NSData.data().toTypedArrayNoCopyOfType(Uint8Array).length"] toInt], 0);
+    }
+    
+    [runtime shutdown];
+}
+
 - (void)testBlockReturningNil {
     
     FJSRuntime *runtime = [self runtimeFailingOnExceptions];

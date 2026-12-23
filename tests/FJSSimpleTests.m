@@ -353,7 +353,63 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
 @property (assign) SEL testSelector;
 @end
 
+// Takes over all of its calls, so it should see arguments that couldn't be passed to the real method.
+@interface FJSTestCallTaker : NSObject
+@property (assign) int callCount;
+@property (assign) BOOL throwException;
+@end
+
+@implementation FJSTestCallTaker
+
+// The arguments are unretained because ARC would otherwise leak them (in this method) when we throw.
+- (BOOL)doFJSFunction:(__unsafe_unretained FJSValue*)function inRuntime:(__unsafe_unretained FJSRuntime*)runtime withValues:(__unsafe_unretained NSArray<FJSValue*>*)values returning:(FJSValue**)returnValue {
+    
+    if (_throwException) {
+        [NSException raise:NSGenericException format:@"doFJSFunction exception"];
+    }
+    
+    _callCount++;
+    return YES;
+}
+
+- (void)takeRect:(CGRect)r {
+}
+
+@end
+
 @implementation FJSBridgeEdgeCases
+
+- (id)objectAtIndexedSubscript:(NSUInteger)idx {
+    return [@[@"zero"] objectAtIndex:idx]; // Throws when it's out of bounds.
+}
+
+- (NSString*)selectorName:(SEL)selector {
+    return selector ? NSStringFromSelector(selector) : @"null";
+}
+
+- (NSString*)cString:(const char *)s {
+    return s ? [NSString stringWithUTF8String:s] : @"null";
+}
+
+- (BOOL)rectIsZero:(CGRect)r {
+    return CGRectEqualToRect(r, CGRectZero);
+}
+
+- (BOOL)isUnsignedMax:(NSUInteger)i {
+    return i == NSUIntegerMax;
+}
+
+- (BOOL)returnBool:(BOOL)b {
+    return b;
+}
+
+- (void*)nullPointer {
+    return NULL;
+}
+
+- (void)makeError:(NSError *__autoreleasing *)outErr {
+    *outErr = [NSError errorWithDomain:[[NSUUID UUID] UUIDString] code:78 userInfo:nil];
+}
 
 - (Class)nilClass {
     return Nil;
@@ -2681,6 +2737,333 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     }];
     
     return dir;
+}
+
+#pragma mark -
+#pragma mark Things which used to crash
+
+- (FJSRuntime*)runtimeCollectingExceptionsIn:(NSMutableArray<NSString*>*)exceptions {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        [exceptions addObject:[exception reason]];
+    }];
+    
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    return runtime;
+}
+
+// Fill up the JS heap and the malloc heap so that anything which was wrongly collected gets written over.
+- (void)churnGarbageInRuntime:(FJSRuntime*)runtime {
+    
+    for (int i = 0; i < 3; i++) {
+        @autoreleasepool {
+            [runtime evaluateScript:@"(function() { var a = []; for (var i = 0; i < 50000; i++) { a.push({ i : i, f : function() { return i; } }); } })(); null;"];
+            [runtime garbageCollect];
+        }
+    }
+}
+
+- (void)testBadCallsAreExceptions {
+    
+    NSArray<NSString*> *scripts = @[
+        @"var f = NSString.string; f();",                                // A method without an object.
+        @"new NSString();",
+        @"NSString();",
+        @"CGRectMake(1, 2, 3, 4)();",
+        @"FJSReturnVoid(1);",                                            // Arguments to things that don't take any.
+        @"noArgumentsBlock(1);",
+        @"throwingBlock();",
+        @"var it = NSArray.arrayWithObject('a')[Symbol.iterator](); it.next.call({});",
+        @"FJSPointer.pointerWithValue(5);",
+        @"edge.intPlusOne_(NSDate.date());",                             // Objects where they can't be.
+        @"edge.rectIsZero_(NSString.stringWithString('x'));",
+        @"edge.rectIsZero_({ x : 1 });",
+        @"FJSTestCGRect({ x : 1 });",
+    ];
+    
+    for (NSString *script in scripts) {
+        
+        NSMutableArray *exceptions = [NSMutableArray array];
+        FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+        runtime[@"noArgumentsBlock"] = ^{ };
+        runtime[@"throwingBlock"]    = ^id(void) { [NSException raise:NSGenericException format:@"block exception"]; return nil; };
+        
+        [runtime evaluateScript:script];
+        XCTAssertEqual([exceptions count], 1, @"%@ %@", script, exceptions);
+        
+        // And we should still be in working order.
+        XCTAssertEqual([[runtime evaluateScript:@"1 + 1"] toInt], 2);
+        
+        [runtime shutdown];
+    }
+}
+
+- (void)testExceptionInDoFJSFunction {
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    
+    FJSTestCallTaker *taker = [FJSTestCallTaker new];
+    runtime[@"taker"] = taker;
+    
+    // These aren't rects, but it's up to doFJSFunction: to decide what to do about that.
+    [runtime evaluateScript:@"taker.takeRect_({ x : 1 }); taker.takeRect_(NSString.stringWithString('x'));"];
+    XCTAssertEqual([taker callCount], 2);
+    XCTAssertEqual([exceptions count], 0);
+    
+    [taker setThrowException:YES];
+    [runtime evaluateScript:@"taker.takeRect_(null);"];
+    XCTAssertEqualObjects(exceptions, @[@"doFJSFunction exception"]);
+    
+    [runtime shutdown];
+}
+
+- (void)testExceptionInIndexedSubscript {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssert([[runtime evaluateScript:@"edge[0] == 'zero'"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"edge[1] === undefined"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testConvertingObjectsWithCycles {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    NSDictionary *d = [[runtime evaluateScript:@"var a = { x : 1 }; a.b = { c : a, y : 2 }; a;"] toObject];
+    XCTAssertEqualObjects(d, (@{@"x": @(1), @"b": @{@"y": @(2)}}));
+    
+    NSArray *ar = [[runtime evaluateScript:@"var ar = [1]; ar.push([ar]); ar;"] toObject];
+    XCTAssertEqualObjects(ar, (@[@(1), @[[NSNull null]]]));
+    
+    // The same thing twice isn't a cycle.
+    d = [[runtime evaluateScript:@"var shared = { z : 3 }; ({ one : shared, two : shared });"] toObject];
+    XCTAssertEqualObjects(d, (@{@"one": @{@"z": @(3)}, @"two": @{@"z": @(3)}}));
+    
+    [runtime shutdown];
+}
+
+- (void)testWrappedStringsAsCArguments {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"edge.selectorName_(NSString.stringWithString('foo:'))"] toObject], @"foo:");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"edge.cString_(NSString.stringWithString('foo'))"] toObject], @"foo");
+    XCTAssertEqual([[runtime evaluateScript:@"edge.intPlusOne_(NSString.stringWithString('41'))"] toInt], 42);
+    XCTAssert([[runtime evaluateScript:@"edge.returnBool_(NSDate.date()) === true"] toBOOL]);
+    
+    // Half of a surrogate pair isn't valid UTF-8, and symbols can't be turned into strings.
+    XCTAssertNotNil([[runtime evaluateScript:@"edge.cString_('\\uD800')"] toObject]);
+    XCTAssertEqualObjects([[runtime evaluateScript:@"edge.cString_(Symbol('x'))"] toObject], @"null");
+    
+    [runtime shutdown];
+}
+
+- (void)testMinusOneAsUnsigned {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssert([[runtime evaluateScript:@"edge.isUnsignedMax_(-1)"] toBOOL]);
+    XCTAssertFalse([[runtime evaluateScript:@"edge.isUnsignedMax_(NaN)"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testNullStructArgument {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssert([[runtime evaluateScript:@"edge.rectIsZero_(null)"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"edge.rectIsZero_(undefined)"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testNullPointerToString {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssertNotNil([[runtime evaluateScript:@"'' + edge.nullPointer()"] toObject]);
+    XCTAssertNotNil([[runtime evaluateScript:@"'' + NSData.data().bytes()"] toObject]);
+    
+    [runtime shutdown];
+}
+
+- (void)testBigIntsAndSymbols {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"10n"] toObject], @(10));
+    XCTAssertNil([[runtime evaluateScript:@"Symbol('x')"] toObject]);
+    
+    [runtime shutdown];
+}
+
+- (void)testPassingABlockAfterCallingIt {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"b"] = ^{ };
+    
+    XCTAssertEqual([[runtime evaluateScript:@"b(); NSArray.arrayWithObject(b).count()"] toInt], 1);
+    
+    [runtime shutdown];
+}
+
+- (void)testBlockWithStructArgument {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    __block NSRange range = NSMakeRange(0, 0);
+    runtime[@"takeRange"] = ^(NSRange r) { range = r; };
+    
+    [runtime evaluateScript:@"takeRange(NSMakeRange(3, 4));"];
+    XCTAssert(NSEqualRanges(range, NSMakeRange(3, 4)));
+    
+    [runtime shutdown];
+}
+
+- (void)testArrayBufferFromData {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"data"] = [@"abc" dataUsingEncoding:NSUTF8StringEncoding];
+    
+    XCTAssertEqual([[runtime evaluateScript:@"new Uint8Array(data.toTypedArrayOfType(ArrayBuffer))[1]"] toInt], 'b');
+    XCTAssertEqual([[runtime evaluateScript:@"new Uint8Array(data.toTypedArrayNoCopyOfType(ArrayBuffer))[2]"] toInt], 'c');
+    
+    [runtime shutdown];
+}
+
+- (void)testWrapperCollectedWhileValueIsHeld {
+    
+    [FJSRuntime setUseSynchronousGarbageCollectForDebugging:YES];
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    FJSValue *held = nil;
+    
+    @autoreleasepool {
+        runtime[@"a"] = [[FJSTestClass alloc] initWithPassedInt:42];
+        held = runtime[@"a"];
+        runtime[@"a"] = nil;
+    }
+    
+    [self churnGarbageInRuntime:runtime];
+    
+    runtime[@"b"] = held;
+    XCTAssertEqual([[runtime evaluateScript:@"b.passedInt()"] toInt], 42);
+    
+    held = nil;
+    [runtime shutdown];
+}
+
+- (void)testAsyncFunctionSurvivesGarbageCollection {
+    
+    [FJSRuntime setUseSynchronousGarbageCollectForDebugging:YES];
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    [runtime evaluateScript:@"var n = 0; (function() { for (var i = 0; i < 100; i++) { DispatchQueue.asyncOnMain(function() { n++; }); } })(); null;"];
+    
+    [self churnGarbageInRuntime:runtime];
+    
+    XCTestExpectation *expectation = [self expectationWithDescription:@"main queue"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [expectation fulfill];
+    });
+    [self waitForExpectations:@[expectation] timeout:10];
+    
+    XCTAssertEqual([[runtime evaluateScript:@"n"] toInt], 100);
+    
+    [runtime shutdown];
+}
+
+- (void)testAsyncFunctionAfterShutdown {
+    
+    @autoreleasepool {
+        FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+        [runtime evaluateScript:@"DispatchQueue.asyncOnMain(function() { FJSAssert(false); }); null;"];
+        [runtime shutdown];
+    }
+    
+    XCTestExpectation *expectation = [self expectationWithDescription:@"main queue"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [expectation fulfill];
+    });
+    [self waitForExpectations:@[expectation] timeout:10];
+}
+
+- (void)testCallingFunctionWithLotsOfArguments {
+    
+    // Making the wrappers for these is enough to get the garbage collector going.
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    [runtime evaluateScript:@"function countThem() { var n = 0; for (var i = 0; i < arguments.length; i++) { n += arguments[i].passedInt(); } return n; }"];
+    
+    for (int pass = 0; pass < 3; pass++) {
+        @autoreleasepool {
+            NSMutableArray *args = [NSMutableArray array];
+            for (int i = 0; i < 30000; i++) {
+                [args addObject:[[FJSTestClass alloc] initWithPassedInt:1]];
+            }
+            
+            XCTAssertEqual([[runtime callFunctionNamed:@"countThem" withArguments:args] toInt], 30000);
+        }
+    }
+    
+    [runtime shutdown];
+}
+
+- (void)testCallFunctionNamedWithFJSValue {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    [runtime evaluateScript:@"function getX(o) { return o.x; }"];
+    FJSValue *o = [[runtime evaluateScript:@"({ x : 5 })"] protect];
+    
+    XCTAssertEqual([[runtime callFunctionNamed:@"getX" withArguments:@[o]] toInt], 5);
+    
+    [o unprotect];
+    [runtime shutdown];
+}
+
+- (void)testErrorPointerOutlivesAutoreleasePool {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    @autoreleasepool {
+        [runtime evaluateScript:@"var err = FJSPointer.objectPointer(); edge.makeError_(err); null;"];
+    }
+    
+    @autoreleasepool {
+        XCTAssertEqual([[runtime[@"err"] toObject] code], 78);
+        [runtime evaluateScript:@"err = null;"]; // Globals can stick around for a bit after shutdown, and then checkForValueLeaks complains.
+    }
+    
+    [runtime shutdown];
+}
+
+- (void)testRuntimesOnMultipleThreads {
+    
+    // All of the runtimes share the symbol tables.
+    dispatch_apply(8, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^(size_t thread) {
+        @autoreleasepool {
+            FJSRuntime *runtime = [FJSRuntime new];
+            for (int i = 0; i < 20; i++) {
+                FJSValue *v = [runtime evaluateScript:@"NSUUID.UUID().UUIDString(); NSCountedSet.set().count(); NSURLComponents.new().host(); NSDateComponents.new().year(); NSIndexPath.indexPathWithIndex(3).length() + CGRectMake(1, 2, 3, 4).size.width;"];
+                XCTAssertEqual([v toInt], 4);
+            }
+            [runtime shutdown];
+        }
+    });
 }
 
 - (void)testBlockReturningNil {

@@ -41,8 +41,11 @@
     
     if ([function isJSFunction]) {
         
+        // Nothing in JavaScript has to be holding on to the function by the time we get around to calling it.
+        [function protect];
         dispatch_async(dispatch_get_main_queue(), ^{
             [function callWithArguments:@[]];
+            [function unprotect];
         });
         
     }
@@ -76,8 +79,10 @@
     FMAssert(function);
     
     if ([function isJSFunction]) {
+        [function protect];
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             [function callWithArguments:@[]];
+            [function unprotect];
         });
         
     }

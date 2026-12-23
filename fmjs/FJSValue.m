@@ -40,7 +40,7 @@
 @end
 
 // This is used for the unit tests.
-static size_t FJSValueLiveInstances = 0;
+static _Atomic(size_t) FJSValueLiveInstances = 0; // Atomic, since runtimes can live on different threads.
 static NSPointerArray *FJSValueLiveWeakArray;
 static BOOL FJSCaptureJSValueInstancesForDebugging;
 
@@ -255,6 +255,18 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     return value;
 }
 
++ (instancetype)valueWithEmptyStructForSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime {
+    
+    FJSObjCValue cv;
+    memset(&cv, 0, sizeof(cv));
+    cv.type = _C_STRUCT_B;
+    
+    FJSValue *value = [self valueWithCValue:cv inRuntime:runtime];
+    [value setSymbol:sym];
+    
+    return value;
+}
+
 + (instancetype)valueWithBlock:(CFTypeRef)block inRuntime:(FJSRuntime*)runtime {
     FMAssert(runtime);
     FJSValue *value = [[self alloc] init];
@@ -287,6 +299,10 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     //  || [(__bridge id)instance isKindOfClass:[NSNull class]]
     if (!instance) {
         return [self valueWithNullInRuntime:runtime];
+    }
+    
+    if ([(__bridge id)instance isKindOfClass:[FJSValue class]]) {
+        return (__bridge FJSValue*)instance; // Already wrapped.
     }
 
 #ifdef FJSAssociateValuesForEquality
@@ -561,6 +577,15 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     return value;
 }
 
+// The call which was supposed to fill us in never finished, so there's nothing in here to use or release.
+- (void)forgetReturnedValue {
+    
+    if (!_madePointerMemory) {
+        _cValue.type = _C_VOID;
+        _cValue.value.pointerValue = NULL;
+    }
+}
+
 - (void)setClass:(Class)c {
     _cValue.type = _C_CLASS;
     _cValue.value.pointerValue = (__bridge void * _Nonnull)(c);
@@ -583,7 +608,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
 }
 
 - (BOOL)isJSFunction {
-    if (!_jsValRef) {
+    // Everything we wrap looks like a function to JSC, since our class has a callAsFunction callback.
+    if (!_jsValRef || !_isJSNative) {
         return NO;
     }
     
@@ -715,11 +741,13 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
                 break;
             }
                 
+            // JS strings aren't cached in _jsValRef, because nothing tells us when the garbage collector takes them away.
             case _C_CHARPTR: {
                 if (_cValue.value.cStringLocation) {
                     JSStringRef string = JSStringCreateWithUTF8CString(_cValue.value.cStringLocation);
-                    _jsValRef = JSValueMakeString([_runtime contextRef], string);
+                    JSValueRef stringValue = JSValueMakeString([_runtime contextRef], string);
                     JSStringRelease(string);
+                    return stringValue;
                 }
                 else {
                     _jsValRef = JSValueMakeNull([_runtime contextRef]);
@@ -731,8 +759,9 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
                 // Selectors are passed in as strings, so that's how they come back out.
                 if (_cValue.value.selectorValue) {
                     JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)NSStringFromSelector(_cValue.value.selectorValue));
-                    _jsValRef = JSValueMakeString([_runtime contextRef], string);
+                    JSValueRef stringValue = JSValueMakeString([_runtime contextRef], string);
                     JSStringRelease(string);
+                    return stringValue;
                 }
                 else {
                     _jsValRef = JSValueMakeNull([_runtime contextRef]);
@@ -1033,6 +1062,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return JSValueMakeUndefined([[self runtime] contextRef]);
     }
     
+    JSContextRef context = [[self runtime] contextRef];
     JSValueRef *elements = malloc(sizeof(JSValueRef) * [ar count]);
     
     for (NSUInteger idx = 0; idx < [ar count]; idx++) {
@@ -1041,11 +1071,16 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         
         FJSValue *v = [FJSValue valueWithInstance:(__bridge CFTypeRef _Nonnull)(o) inRuntime:[self runtime]];
         elements[idx] = [v nativeJSValueRef];
+        JSValueProtect(context, elements[idx]); // The garbage collector can't see into malloced memory.
     }
     
     JSValueRef exception = nil;
     JSObjectRef arrayRef = JSObjectMakeArray([[self runtime] contextRef], [ar count], elements, &exception);
     [[self runtime] reportPossibleJSException:exception];
+    
+    for (NSUInteger idx = 0; idx < [ar count]; idx++) {
+        JSValueUnprotect(context, elements[idx]);
+    }
     
     free(elements);
     
@@ -1078,6 +1113,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
                     
                 case kJSTypeString:
                 case kJSTypeObject:
+                case FJSTypeSymbol:
+                case FJSTypeBigInt:
                     type = _C_ID;
                     break;
                     
@@ -1125,6 +1162,10 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return _cValue.value.cStringLocation ? [NSString stringWithUTF8String:_cValue.value.cStringLocation] : nil;
     }
     
+    if (FJSTypeEncodingIsNumeric(_cValue.type)) {
+        return [self numberFromCValue];
+    }
+    
     if (_cValue.value.pointerValue) {
         
         // return types like CFURLRef can end up down here.
@@ -1137,6 +1178,27 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     }
     
     FMAssert(_symbol); // Why else would we be here?
+    
+    return nil;
+}
+
+- (nullable NSNumber*)numberFromCValue {
+    
+    switch (_cValue.type) {
+        case _C_BOOL:       return @(_cValue.value.boolValue);
+        case _C_CHR:        return @(_cValue.value.charValue);
+        case _C_UCHR:       return @(_cValue.value.ucharValue);
+        case _C_SHT:        return @(_cValue.value.shortValue);
+        case _C_USHT:       return @(_cValue.value.ushortValue);
+        case _C_INT:        return @(_cValue.value.intValue);
+        case _C_UINT:       return @(_cValue.value.uintValue);
+        case _C_LNG:        return @(_cValue.value.longValue);
+        case _C_ULNG:       return @(_cValue.value.unsignedLongValue);
+        case _C_LNG_LNG:    return @(_cValue.value.longLongValue);
+        case _C_ULNG_LNG:   return @(_cValue.value.unsignedLongLongValue);
+        case _C_FLT:        return @(_cValue.value.floatValue);
+        case _C_DBL:        return @(_cValue.value.doubleValue);
+    }
     
     return nil;
 }
@@ -1238,11 +1300,17 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         }
         
         JSStringRef resultStringJS = JSValueToStringCopy([_runtime contextRef], _jsValRef, NULL);
-        NSString *o = (NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, resultStringJS));
-        JSStringRelease(resultStringJS);
+        if (!resultStringJS) { // Symbols can't be turned into strings.
+            _cValue.value.cStringLocation = NULL;
+            return NO;
+        }
         
         // The callee gets a pointer into this, so it has to outlive the call. dealloc frees it.
-        _cValue.value.cStringLocation = strdup([o UTF8String]);
+        // Not -[NSString UTF8String], since that's NULL for strings with half of a surrogate pair in them.
+        size_t bufferSize = JSStringGetMaximumUTF8CStringSize(resultStringJS);
+        _cValue.value.cStringLocation = calloc(1, MAX(bufferSize, 1));
+        JSStringGetUTF8CString(resultStringJS, _cValue.value.cStringLocation, bufferSize);
+        JSStringRelease(resultStringJS);
         _madeCStringMemory = YES;
         return YES;
     }
@@ -1264,7 +1332,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             return YES;
         }
         
-        FMAssert(NO);
+        _cValue.type = _C_SEL;
+        _cValue.value.selectorValue = NULL;
         return NO;
         
     }
@@ -1295,6 +1364,10 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return [[self instance] boolValue];
     }
     
+    if (FJSTypeEncodingIsNumeric(_cValue.type)) {
+        return [[self numberFromCValue] boolValue];
+    }
+    
     return _cValue.value.boolValue;
 }
 
@@ -1311,9 +1384,12 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     if (_cValue.type == _C_PTR) {
         // We're probably pointing to a struct.
         double *d = _cValue.value.pointerValue;
-        return *d;
+        return d ? *d : 0;
     }
     
+    if (FJSTypeEncodingIsNumeric(_cValue.type)) {
+        return [[self numberFromCValue] doubleValue];
+    }
     
     if ([self isInstance] && [[self instance] isKindOfClass:[FJSPointer class]]) {
         FJSPointer *p = [self instance];
@@ -1339,6 +1415,10 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         FMAssert(p->ptr);
         
         return p->cValue.value.longLongValue;
+    }
+    
+    if (FJSTypeEncodingIsNumeric(_cValue.type)) {
+        return [[self numberFromCValue] longLongValue];
     }
     
     FMAssert(_cValue.type);
@@ -1472,7 +1552,13 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return nil;
     }
     
-    if (!JSValueIsObject([_runtime contextRef], _jsValRef)) {
+    FJSRuntime *runtime = _runtime; // It's weak, and we don't want it going away in the middle of this.
+    if (![runtime contextRef]) {
+        NSLog(@"Can't call a JavaScript function after its runtime has been shut down");
+        return nil;
+    }
+    
+    if (!JSValueIsObject([runtime contextRef], _jsValRef)) {
         FMAssert(NO);
         return nil;
     }
@@ -1495,6 +1581,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             }
             
             jsArgumentsArray[i] = [v JSValueRef];
+            JSValueProtect([runtime contextRef], jsArgumentsArray[i]); // The garbage collector can't see into malloced memory.
         }
     }
     
@@ -1511,6 +1598,9 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     }];
     
     if (jsArgumentsArray) {
+        for (NSUInteger i = 0; i < argumentsCount; i++) {
+            JSValueUnprotect([runtime contextRef], jsArgumentsArray[i]);
+        }
         free(jsArgumentsArray);
     }
     

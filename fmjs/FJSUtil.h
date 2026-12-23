@@ -9,6 +9,10 @@
 #import <Foundation/Foundation.h>
 @import JavaScriptCore;
 
+// kJSTypeSymbol and kJSTypeBigInt aren't in all of the SDKs we build with, but scripts can still make them.
+#define FJSTypeSymbol ((JSType)6)
+#define FJSTypeBigInt ((JSType)7)
+
 BOOL FJSCharEquals(const char *__s1, const char *__s2);
 BOOL FJSStringIsNumber(NSString *s);
 

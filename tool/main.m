@@ -107,6 +107,10 @@ int main(int argc, const char * argv[]) {
             // Execute contents of stdin
             NSData *stdinData = [stdinHandle readDataToEndOfFile];
             NSString *string = [[NSString alloc] initWithData:stdinData encoding:NSUTF8StringEncoding];
+            if (!string) {
+                fprintf(stderr, "%s: the script isn't valid UTF-8\n", program_name);
+                exit(1);
+            }
             FJSToolExecuteScriptWithArguments(string, nil, arguments);
         }
         else {

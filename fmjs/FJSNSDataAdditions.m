@@ -91,6 +91,10 @@ static size_t FJSTypedArrayElementSize(JSTypedArrayType type) {
 
 - (FJSValue*)toTypedArray:(JSTypedArrayType)type runtime:(FJSRuntime*)runtime {
     
+    if (type == kJSTypedArrayTypeArrayBuffer) { // It's in the list of types, but JSObjectMakeTypedArray doesn't make them.
+        return [self toArrayBufferInFJSRuntime:runtime];
+    }
+    
     // JSObjectMakeTypedArray takes a count of elements, not bytes.
     size_t elementSize = FJSTypedArrayElementSize(type);
     size_t elementCount = [self length] / elementSize;
@@ -103,6 +107,11 @@ static size_t FJSTypedArrayElementSize(JSTypedArrayType type) {
 - (FJSValue*)toTypedArrayNoCopy:(JSTypedArrayType)type runtime:(FJSRuntime*)runtime {
     
     CFRetain((__bridge CFTypeRef)(self));
+    
+    if (type == kJSTypedArrayTypeArrayBuffer) {
+        JSObjectRef buffer = JSObjectMakeArrayBufferWithBytesNoCopy([runtime contextRef], (void*)[self bytes], [self length], FJSTypedArrayNSDataDeallocator, (__bridge void *)(self), NULL);
+        return [FJSValue valueWithJSValueRef:buffer inRuntime:runtime];
+    }
     
     JSObjectRef ar = JSObjectMakeTypedArrayWithBytesNoCopy([runtime contextRef], type, (void*)[self bytes], [self length], FJSTypedArrayNSDataDeallocator, (__bridge void *)(self), NULL);
     return [FJSValue valueWithJSValueRef:ar inRuntime:runtime];

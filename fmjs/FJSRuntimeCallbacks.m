@@ -35,6 +35,24 @@ static BOOL FJSIsIndexedLookup(id object, NSString *propertyName, NSUInteger *in
     return YES;
 }
 
+// Objective-C exceptions can't be allowed to unwind through JavaScriptCore, so they're turned into JavaScript exceptions.
+static void FJSSetJSException(JSContextRef ctx, JSValueRef *exception, NSString *message) {
+    
+    if (!exception) {
+        return;
+    }
+    
+    JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)(message ? message : @"Unknown exception"));
+    JSValueRef messageValue = JSValueMakeString(ctx, string);
+    JSStringRelease(string);
+    
+    *exception = JSObjectMakeError(ctx, 1, &messageValue, NULL);
+}
+
+static void FJSSetJSExceptionFromNSException(JSContextRef ctx, JSValueRef *exception, NSException *e) {
+    FJSSetJSException(ctx, exception, [NSString stringWithFormat:@"%@ %@", [e name], [e reason]]);
+}
+
 @implementation FJSRuntime (JSCallbacks)
 
 
@@ -215,7 +233,13 @@ static JSValueRef FJSToString(JSContextRef ctx, JSObjectRef function, JSObjectRe
     FJSRuntime *runtime = [FJSRuntime runtimeInContext:ctx];
     FJSValue *valueFromJSObject = [FJSValue valueWithJSValueRef:object inRuntime:runtime];
     
-    return [runtime convertObject:valueFromJSObject toType:kJSTypeString exception:exception];
+    @try {
+        return [runtime convertObject:valueFromJSObject toType:kJSTypeString exception:exception];
+    }
+    @catch (NSException *e) {
+        FJSSetJSExceptionFromNSException(ctx, exception, e);
+        return JSValueMakeUndefined(ctx);
+    }
 }
 
 static JSValueRef FJSToJSON(JSContextRef ctx, JSObjectRef function, JSObjectRef object, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception)
@@ -269,7 +293,7 @@ static JSValueRef FJSToJSON(JSContextRef ctx, JSObjectRef function, JSObjectRef 
     
     if (!jsonData) {
         
-        NSString *reason = [NSString stringWithFormat:@"%@", error ? @"Unavailable JSON API" : [error localizedDescription]];
+        NSString *reason = [NSString stringWithFormat:@"%@", error ? [error localizedDescription] : @"Unavailable JSON API"];
         
         NSException *e = [NSException exceptionWithName:@"toJSONException" reason:reason userInfo:nil];
         
@@ -296,6 +320,8 @@ static JSValueRef FJSToJSON(JSContextRef ctx, JSObjectRef function, JSObjectRef 
 // `thisObject` points to. Reads route through JSObjectGetPropertyAtIndex so the existing
 // NSArray subscript path (FJSStringIsNumber + objectAtIndexedSubscript:) handles wrapping.
 static JSValueRef FJSArrayIteratorNext(JSContextRef ctx, JSObjectRef function, JSObjectRef thisObject, size_t argumentCount, const JSValueRef arguments[], JSValueRef *exception) {
+    
+    JSValueRef lookupException = NULL; // Not every caller of ours gives us somewhere to put these.
 
     JSStringRef arrKey    = JSStringCreateWithUTF8CString("_arr");
     JSStringRef idxKey    = JSStringCreateWithUTF8CString("_idx");
@@ -303,9 +329,22 @@ static JSValueRef FJSArrayIteratorNext(JSContextRef ctx, JSObjectRef function, J
     JSStringRef doneKey   = JSStringCreateWithUTF8CString("done");
     JSStringRef lengthKey = JSStringCreateWithUTF8CString("length");
 
-    JSValueRef arrVal  = JSObjectGetProperty(ctx, thisObject, arrKey, exception);
-    JSValueRef idxVal  = JSObjectGetProperty(ctx, thisObject, idxKey, exception);
-    JSObjectRef arrObj = JSValueToObject(ctx, arrVal, exception);
+    JSValueRef arrVal  = JSObjectGetProperty(ctx, thisObject, arrKey, &lookupException);
+    JSValueRef idxVal  = JSObjectGetProperty(ctx, thisObject, idxKey, &lookupException);
+    JSObjectRef arrObj = (arrVal && JSValueIsObject(ctx, arrVal)) ? JSValueToObject(ctx, arrVal, &lookupException) : NULL;
+    
+    if (!arrObj || lookupException) { // var next = iterator.next; next();
+    
+        JSStringRelease(arrKey);
+        JSStringRelease(idxKey);
+        JSStringRelease(valueKey);
+        JSStringRelease(doneKey);
+        JSStringRelease(lengthKey);
+        
+        FJSSetJSException(ctx, exception, @"next() was called on something that isn't an array iterator");
+        return JSValueMakeUndefined(ctx);
+    }
+    
     double idx         = JSValueToNumber(ctx, idxVal, exception);
 
     JSValueRef lenVal = JSObjectGetProperty(ctx, arrObj, lengthKey, exception);
@@ -520,11 +559,28 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
             
             // Grab symbol
             void *dlsymbol = dlsym(RTLD_DEFAULT, [propertyName UTF8String]);
-            assert(dlsymbol);
             
-            if (dlsymbol) {
+            if (!dlsymbol) {
+                // It's in the bridgesupport file, but not on this version of the OS.
+                return JSValueMakeUndefined([self contextRef]);
+            }
+            else {
+                
+                char constantType = [[sym runtimeType] length] ? [[sym runtimeType] characterAtIndex:0] : 0;
+                
+                if ((constantType == _C_ID || constantType == _C_PTR) && !*(void **)dlsymbol) {
+                    return JSValueMakeNull([self contextRef]);
+                }
                 
                 FJSValue *value = [FJSValue valueWithConstantPointer:dlsymbol withSymbol:sym inRuntime:self];
+                
+                if (!value) {
+                    return JSValueMakeUndefined([self contextRef]);
+                }
+                
+                if (FJSTypeEncodingIsNumeric(constantType)) {
+                    return [value JSValueRef]; // This is a real JS number, so that things like === work.
+                }
                 
                 JSValueRef jsValue = [self newJSValueForWrapper:value];
                 
@@ -790,7 +846,8 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
         }
         
         // Fuck it, you're getting a string.
-        JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)[o description]);
+        NSString *description = [o description];
+        JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)(description ? description : @""));
         JSValueRef value = JSValueMakeString([self contextRef], string);
         JSStringRelease(string);
         return value;
@@ -852,7 +909,13 @@ static bool FJS_hasProperty(JSContextRef ctx, JSObjectRef object, JSStringRef pr
     
     FJSValue *fobj = [FJSValue valueWithJSValueRef:object inRuntime:runtime];
     
-    return [runtime object:fobj hasProperty:propertyName];
+    @try {
+        return [runtime object:fobj hasProperty:propertyName];
+    }
+    @catch (NSException *e) {
+        debug(@"Exception looking for %@: %@", propertyName, e);
+        return NO;
+    }
 }
 
 
@@ -867,9 +930,13 @@ JSValueRef FJS_getProperty(JSContextRef ctx, JSObjectRef object, JSStringRef pro
     FJSRuntime *runtime = [FJSRuntime runtimeInContext:ctx];
     FJSValue *valueFromJSObject = [FJSValue valueWithJSValueRef:object inRuntime:runtime];
     
-    JSValueRef propertyValueRef = [runtime getProperty:propertyName inObject:valueFromJSObject exception:exception];
-    
-    return propertyValueRef;
+    @try {
+        return [runtime getProperty:propertyName inObject:valueFromJSObject exception:exception];
+    }
+    @catch (NSException *e) {
+        FJSSetJSExceptionFromNSException(ctx, exception, e);
+        return JSValueMakeUndefined(ctx);
+    }
 }
 
 static bool FJS_deleteProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef* exception) {
@@ -899,11 +966,28 @@ static bool FJS_setProperty(JSContextRef ctx, JSObjectRef object, JSStringRef pr
     FJSValue *fvalue     = [FJSValue valueWithJSValueRef:value inRuntime:runtime];
     FJSValue *fobject    = [FJSValue valueWithJSValueRef:object inRuntime:runtime];
     
-    return [runtime setValue:fvalue forProperty:propertyName inObject:fobject exception:exception];
+    @try {
+        return [runtime setValue:fvalue forProperty:propertyName inObject:fobject exception:exception];
+    }
+    @catch (NSException *e) {
+        FJSSetJSExceptionFromNSException(ctx, exception, e);
+        return NO;
+    }
 }
 
 static JSObjectRef FJS_callAsConstructor(JSContextRef ctx, JSObjectRef constructor, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception) {
     FJSTrace(@"%s:%d", __FUNCTION__, __LINE__);
+    
+    // JSC wants an object or an exception from us, and crashes when it doesn't get either.
+    FJSValue *value = (__bridge FJSValue *)JSObjectGetPrivate(constructor);
+    
+    if ([value isClass]) {
+        NSString *className = NSStringFromClass([value rtClass]);
+        FJSSetJSException(ctx, exception, [NSString stringWithFormat:@"%@ can't be used with the new operator. Try %@.new() or %@.alloc().init()", className, className, className]);
+    }
+    else {
+        FJSSetJSException(ctx, exception, @"This object can't be used with the new operator");
+    }
     
     return nil;
 }
@@ -958,15 +1042,12 @@ static JSValueRef FJS_callAsFunction(JSContextRef context, JSObjectRef functionJ
         return [runtime invokeDynamicObjCMethodOnObject:objectToCall withArguments:args exception:exception];
     }
     
-#ifdef DEBUG
     if (!([functionToCall isCFunction] || [functionToCall isClassMethod] || [functionToCall isInstanceMethod] || [functionToCall isBlock])) {
-        debug(@"Why the heck are we calling on a type that's not a function?! (%u)", JSValueGetType(context, thisObject));
-        debug(@"Is it a JS function? %d", [functionToCall isJSFunction]);
-        
-        FMAssert(!([functionToCall isJSFunction] && [functionToCall isJSNative]));
-        
+        // JSC thinks everything we wrap is a function, so things like NSString() get here.
+        NSString *name = [functionToCall isClass] ? NSStringFromClass([functionToCall rtClass]) : @"This object";
+        FJSSetJSException(context, exception, [NSString stringWithFormat:@"%@ is not a function", name]);
+        return JSValueMakeUndefined(context);
     }
-#endif
     
     return [runtime invokeFunction:functionToCall onObject:objectToCall withArguments:args exception:exception];
 }
@@ -978,8 +1059,13 @@ static JSValueRef FJS_convertToType(JSContextRef context, JSObjectRef object, JS
     FJSRuntime *runtime       = [FJSRuntime runtimeInContext:context];
     FJSValue *objectToConvert = [FJSValue valueWithJSValueRef:object inRuntime:runtime];
     
-    return [runtime convertObject:objectToConvert toType:type exception:exception];
-    
+    @try {
+        return [runtime convertObject:objectToConvert toType:type exception:exception];
+    }
+    @catch (NSException *e) {
+        FJSSetJSExceptionFromNSException(context, exception, e);
+        return JSValueMakeUndefined(context);
+    }
 }
 
 static void FJS_finalize(JSObjectRef object) {
@@ -993,6 +1079,11 @@ static void FJS_finalize(JSObjectRef object) {
             FMAssert(![(__bridge FJSValue*)value isJSNative]); // Sanity.
             
             [(__bridge FJSValue*)value setDebugFinalizeCalled:YES];
+            
+            // Someone in Objective-C might still be holding on to the FJSValue. If it goes back to JavaScript, it needs a new wrapper.
+            if ([(__bridge FJSValue*)value jsValRef] == object) {
+                [(__bridge FJSValue*)value setJsValRef:nil];
+            }
             
             FJSRuntime *rt = [(__bridge FJSValue*)value runtime];
             

@@ -70,8 +70,28 @@ NSString *FJSStructNameFromRuntimeType(NSString *runtimeType) {
     return l;
 }
 
-NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx);
-NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx) {
+// The objects we're in the middle of converting. JS objects can contain themselves (a.b = { c : a }), and without keeping track we'd recurse until the stack ran out.
+typedef struct FJSConversionParent {
+    JSObjectRef object;
+    const struct FJSConversionParent *parent;
+} FJSConversionParent;
+
+static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typeEncoding, JSContextRef context, const FJSConversionParent *parent);
+
+static BOOL FJSIsBeingConverted(JSValueRef jsValue, const FJSConversionParent *parent) {
+    
+    for (; parent; parent = parent->parent) {
+        if (parent->object == jsValue) {
+            return YES;
+        }
+    }
+    
+    return NO;
+}
+
+static NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx, const FJSConversionParent *parent) {
+    
+    FJSConversionParent current = { arrayValue, parent };
     
     JSValueRef exception = NULL;
     JSStringRef lengthJS = JSStringCreateWithUTF8CString("length");
@@ -91,7 +111,13 @@ NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx) {
             return nil;
         }
         
-        obj = FJSNativeObjectFromJSValue(jsValue, @"@", ctx);
+        if (FJSIsBeingConverted(jsValue, &current)) {
+            NSLog(@"Array can not contain itself, or one of its parents (at index %lu)", (unsigned long)i);
+        }
+        else {
+            obj = FJSNativeObjectFromJSValueWithParent(jsValue, @"@", ctx, &current);
+        }
+        
         if (obj == nil) {
             obj = [NSNull null];
         }
@@ -102,8 +128,9 @@ NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx) {
     return [array copy];
 }
 
-NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef context);
-NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef context) {
+static NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef context, const FJSConversionParent *parent) {
+    
+    FJSConversionParent current = { jsObject, parent };
     JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(context, jsObject);
     NSUInteger length = JSPropertyNameArrayGetCount(names);
     
@@ -117,15 +144,16 @@ NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef
         JSValueRef jsValue = JSObjectGetProperty(context, jsObject, name, &exception);
         
         if (exception != NULL) {
+            JSPropertyNameArrayRelease(names);
             return nil;
         }
         
-        if (jsValue == jsObject) {
-            NSLog(@"Dictionary can not contain self (%@)", key);
+        if (FJSIsBeingConverted(jsValue, &current)) {
+            NSLog(@"Dictionary can not contain itself, or one of its parents (%@)", key);
             continue;
         }
         
-        obj = FJSNativeObjectFromJSValue(jsValue, @"@", context);
+        obj = FJSNativeObjectFromJSValueWithParent(jsValue, @"@", context, &current);
         if (obj == nil) {
             obj = [NSNull null];
         }
@@ -138,18 +166,22 @@ NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef
     return [dictionary copy];
 }
 
-BOOL FJSObjectIsArray(JSObjectRef jsObject, JSContextRef context);
-BOOL FJSObjectIsArray(JSObjectRef jsObject, JSContextRef context) {
+// Going straight from a negative (or NaN) double to an unsigned integer is undefined in C, and on Apple silicon you get 0. Passing -1 should
+// give you NSUIntegerMax, same as it does in C.
+static unsigned long long FJSUnsignedFromDouble(double d) {
     
-    JSStringRef scriptJS = JSStringCreateWithUTF8CString("return arguments[0].constructor == Array.prototype.constructor");
-    JSObjectRef fn = JSObjectMakeFunction(context, NULL, 0, NULL, scriptJS, NULL, 1, NULL);
-    JSValueRef result = JSObjectCallAsFunction(context, fn, NULL, 1, (JSValueRef *)&jsObject, NULL);
-    JSStringRelease(scriptJS);
+    if (isnan(d)) {
+        return 0;
+    }
     
-    return JSValueToBoolean(context, result);
+    return d < 0 ? (unsigned long long)(long long)d : (unsigned long long)d;
 }
 
 id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSContextRef context) {
+    return FJSNativeObjectFromJSValueWithParent(jsValue, typeEncoding, context, NULL);
+}
+
+static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typeEncoding, JSContextRef context, const FJSConversionParent *parent) {
     
     
     // FIXME: Hey gus add a  || [FJSSymbol symbolForCFType:typeEncoding] and the rest to make that work for getting CGImageRefs out of things.
@@ -216,16 +248,36 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
                 
                 
                 JSStringRef resultStringJS = JSValueToStringCopy(context, jsValue, NULL);
+                if (!resultStringJS) { // Someone gave it a toString which throws.
+                    return nil;
+                }
+                
                 NSString *functionString = (NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, resultStringJS));
                 JSStringRelease(resultStringJS);
                 return functionString;
             }
-            else if (FJSObjectIsArray(jsObject, context)) {
-                return FJSNativeArrayFromJSObject(jsObject, context);
+            else if (JSValueIsArray(context, jsValue)) {
+                return FJSNativeArrayFromJSObject(jsObject, context, parent);
             }
             
-            return FJSNativeDictionaryFromJSObject(jsObject, context);
+            return FJSNativeDictionaryFromJSObject(jsObject, context, parent);
         }
+        
+        if (JSValueGetType(context, jsValue) == FJSTypeBigInt) {
+            JSStringRef resultStringJS = JSValueToStringCopy(context, jsValue, NULL);
+            if (!resultStringJS) {
+                return nil;
+            }
+            
+            NSString *digits = (NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, resultStringJS));
+            JSStringRelease(resultStringJS);
+            return [NSDecimalNumber decimalNumberWithString:digits];
+        }
+        
+        if (JSValueGetType(context, jsValue) == FJSTypeSymbol) {
+            return nil; // There isn't anything in Cocoa that matches up with these.
+        }
+
 #ifdef DEBUG
         JSType type = JSValueGetType(context, jsValue);
         debug(@"What am I supposed to do with %d?", type);
@@ -247,7 +299,7 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
     }
     
     if ([typeEncoding isEqualToString:@"S"]) {
-        unsigned short v = JSValueToNumber(context, jsValue, NULL);
+        unsigned short v = (unsigned short)FJSUnsignedFromDouble(JSValueToNumber(context, jsValue, NULL));
         return @(v);
     }
     
@@ -257,7 +309,7 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
     }
     
     if ([typeEncoding isEqualToString:@"I"]) {
-        uint v = JSValueToNumber(context, jsValue, NULL);
+        uint v = (uint)FJSUnsignedFromDouble(JSValueToNumber(context, jsValue, NULL));
         return @(v);
     }
     
@@ -268,7 +320,7 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
     }
     
     if ([typeEncoding isEqualToString:@"L"]) {
-        unsigned long v = JSValueToNumber(context, jsValue, NULL);
+        unsigned long v = FJSUnsignedFromDouble(JSValueToNumber(context, jsValue, NULL));
         return @(v);
     }
     
@@ -288,7 +340,7 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
     }
     
     if ([typeEncoding isEqualToString:@"Q"]) {
-        unsigned long long v = JSValueToNumber(context, jsValue, NULL);
+        unsigned long long v = FJSUnsignedFromDouble(JSValueToNumber(context, jsValue, NULL));
         return @(v);
     }
     
@@ -305,7 +357,7 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
     if ([typeEncoding isEqualToString:@"c"] || [typeEncoding isEqualToString:@"C"]) { // _C_CHR, _C_UCHR
         
         id f = FJSNativeObjectFromJSValue(jsValue, @"@", context);
-        if ([f isKindOfClass:[NSString class]] && [f length]) {
+        if ([f isKindOfClass:[NSString class]] && [f length] && [f UTF8String]) { // UTF8String is NULL for things like '\uD800'.
             char c = [f UTF8String][0];
             NSNumber *n = @(c);
             FMAssert(FJSCharEquals([n objCType], @encode(char)));
@@ -647,19 +699,12 @@ NSString *FJSNameForJSType(JSType type) {
         return @"kJSTypeObject";
     }
     
-    if (@available(macOS 10.15, *)) {
-        if (type == kJSTypeSymbol) {
-            return @"kJSTypeSymbol";
-        }
+    else if (type == FJSTypeSymbol) {
+        return @"kJSTypeSymbol";
     }
-    
-#ifdef FMJS_Allow_kJSTypeBigInt
-    if (@available(macOS 15.0, *)) {
-        if (type == kJSTypeBigInt) {
-            return @"kJSTypeBigInt";
-        }
+    else if (type == FJSTypeBigInt) {
+        return @"kJSTypeBigInt";
     }
-#endif
     
     FMAssert(NO); // What type is this?
     

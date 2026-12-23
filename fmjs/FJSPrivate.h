@@ -40,6 +40,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (assign) JSType jsValueType;
 @property (weak) FJSRuntime *runtime;
 @property (assign) BOOL debugFinalizeCalled;
+@property (assign, nullable) JSValueRef jsValRef;
 
 
 + (nullable instancetype)valueWithSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime;
@@ -52,6 +53,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)valueWithNumber:(NSNumber*)number unboxedAsSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithNewObjectInRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithSerializedJSFunction:(NSString*)function inRuntime:(FJSRuntime*)runtime;
++ (instancetype)valueWithEmptyStructForSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithPointer:(void*)p ofType:(char)type inRuntime:(FJSRuntime*)runtime;
 
 + (void)setCaptureJSValueInstancesForDebugging:(BOOL)b;
@@ -77,6 +79,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (Class)rtClass;
 - (void)setClass:(Class)c;
 - (FJSValue*)valueByRetainingReturnedObject;
+- (void)forgetReturnedValue;
 
 - (FJSValue*)unwrapValue __attribute__((cf_returns_retained));
 

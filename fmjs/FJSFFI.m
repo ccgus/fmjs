@@ -28,6 +28,16 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
     return [runtimeType hasPrefix:@"@"];
 }
 
+// {CGPoint="x"d"y"d} -> {CGPoint=dd}
+static NSString *FJSTypeByRemovingFieldNames(NSString *runtimeType) {
+    
+    if ([runtimeType rangeOfString:@"\""].location == NSNotFound) {
+        return runtimeType;
+    }
+    
+    return [runtimeType stringByReplacingOccurrencesOfString:@"\"[^\"]*\"" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, [runtimeType length])];
+}
+
 @implementation FJSFFI
 
 
@@ -46,6 +56,28 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
     
     if ([argument isStruct] && FJSRuntimeTypeIsObject([argSymbol runtimeType])) {
         FJSValue *coercedArgument = [FJSValue valueWithInstance:(__bridge CFTypeRef)[argument structToString] inRuntime:_runtime];
+        [coercedArguments addObject:coercedArgument];
+        return coercedArgument;
+    }
+    
+    if ([argument isJSNative] && ![argument cValue].type && [[argSymbol runtimeType] hasPrefix:@"{"]) {
+        // reasonArgumentsCantBePassed:toSymbol: only lets null and undefined through for structs. Whoever we're calling is going to read a whole struct, so give them an empty one.
+        FJSValue *coercedArgument = [FJSValue valueWithEmptyStructForSymbol:argSymbol inRuntime:_runtime];
+        [coercedArguments addObject:coercedArgument];
+        return coercedArgument;
+    }
+    
+    // Wrapped strings should work anywhere a JavaScript string does. Otherwise the callee gets a pointer to the NSString as its SEL or char *.
+    if ([self canConvertStringArgument:argument forSymbol:argSymbol]) {
+        FJSValue *coercedArgument = [FJSValue valueWithString:[argument toObject] inRuntime:_runtime];
+        [coercedArgument pushJSValueToNativeType:[argSymbol runtimeType]];
+        [coercedArguments addObject:coercedArgument];
+        return coercedArgument;
+    }
+    
+    if ([argument isInstance] && ![argument isJSNative] && [[argSymbol runtimeType] isEqualToString:@"B"] && ![self canUnboxArgument:argument forSymbol:argSymbol]) {
+        // Objects are true in JavaScript.
+        FJSValue *coercedArgument = [FJSValue valueWithNumber:@([argument instance] != nil) unboxedAsSymbol:argSymbol inRuntime:_runtime];
         [coercedArguments addObject:coercedArgument];
         return coercedArgument;
     }
@@ -69,12 +101,87 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
     return FJSTypeEncodingIsNumeric([[argSymbol runtimeType] characterAtIndex:0]) && [[argument instance] isKindOfClass:[NSNumber class]];
 }
 
+- (BOOL)canConvertStringArgument:(FJSValue *)argument forSymbol:(FJSSymbol *)argSymbol {
+    
+    if ([[argSymbol runtimeType] length] != 1 || [argument isJSNative] || ![argument isInstance]) {
+        return NO;
+    }
+    
+    char type = [[argSymbol runtimeType] characterAtIndex:0];
+    
+    return (type == _C_SEL || type == _C_CHARPTR || (FJSTypeEncodingIsNumeric(type) && type != _C_BOOL)) && [[argument instance] isKindOfClass:[NSString class]];
+}
+
+// Is this a wrapped object (or class, or block) on its way to something that can't be one? The callee would end up with the bits of our pointer.
+- (BOOL)isObjectArgument:(FJSValue *)argument incompatibleWithSymbol:(FJSSymbol *)argSymbol {
+    
+    if ([argument isJSNative] || !([argument isInstance] || [argument isClass] || [argument isBlock]) || ![[argSymbol runtimeType] length]) {
+        return NO;
+    }
+    
+    char type = [[argSymbol runtimeType] characterAtIndex:0];
+    
+    if (type == _C_BOOL && [argument isInstance]) {
+        return NO;
+    }
+    
+    if (type == _C_CLASS) {
+        return ![argument isClass];
+    }
+    
+    return type == _C_STRUCT_B || type == _C_SEL || type == _C_CHARPTR || FJSTypeEncodingIsNumeric(type);
+}
+
+// This is on top of what checkArgumentsWithSymbol: does. It's separate because objects which implement doFJSFunction:… get to see their arguments no matter what they are.
+- (nullable NSString *)reasonArgumentsCantBePassed:(NSArray *)arguments toSymbol:(FJSSymbol *)functionSymbol {
+    
+    NSUInteger idx = 0;
+    for (FJSValue *v in arguments) {
+        
+        if (idx >= [[functionSymbol arguments] count]) {
+            break;
+        }
+        
+        FJSSymbol *argSymbol = [[functionSymbol arguments] objectAtIndex:idx];
+        
+        if ([v isJSNative] && [[argSymbol runtimeType] hasPrefix:@"{"] && ![v isNull] && ![v isUndefined]) {
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got a JavaScript value when %@ was needed.", idx, [argSymbol runtimeType]];
+        }
+        
+        if ([self isObjectArgument:v incompatibleWithSymbol:argSymbol] && ![self canConvertStringArgument:v forSymbol:argSymbol] && ![self canUnboxArgument:v forSymbol:argSymbol]) {
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got an object (%@) when %@ was needed.", idx, NSStringFromClass([[v instance] class]), [argSymbol runtimeType]];
+        }
+        
+        idx++;
+    }
+    
+    return nil;
+}
+
+// Methods like contentsOfDirectoryAtPath:error: hand back autoreleased objects. The script might not look at it till later.
+- (void)retainObjectsReturnedInArguments:(NSArray *)arguments {
+    
+    for (FJSValue *v in arguments) {
+        if ([v isKindOfClass:[FJSValue class]] && ![v isJSNative] && [v isInstance] && [[v instance] isKindOfClass:[FJSPointer class]]) {
+            [(FJSPointer *)[v instance] retainReturnedObject];
+        }
+    }
+}
+
 - (nullable FJSValue*)objcInvoke {
-    assert([_caller instance]);
+    
     FJSSymbol *functionSymbol = [_f symbol];
     assert(functionSymbol);
     
     NSString *methodName = [functionSymbol name];
+    
+    if (![_caller instance]) {
+        // var f = foo.bar; f();
+        NSString *reason = [NSString stringWithFormat:@"The method %@ was called without an object.", methodName];
+        [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+        return [FJSValue valueWithUndefinedInRuntime:_runtime];
+    }
+    
     BOOL isInFJSRuntimeCall = NO;
     NSArray *arguments = _args;
     
@@ -105,6 +212,13 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         }
         
         NSMethodSignature *methodSignature = [object methodSignatureForSelector:selector];
+        if (!methodSignature) {
+            // The method was looked up on one object, and then called on another.
+            NSString *reason = [NSString stringWithFormat:@"%@ does not have a method named %@.", NSStringFromClass([object class]), methodName];
+            [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+            return [FJSValue valueWithUndefinedInRuntime:_runtime];
+        }
+        
         NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:methodSignature];
         
         [invocation retainArguments];
@@ -121,6 +235,12 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
             return [FJSValue valueWithUndefinedInRuntime:_runtime];
         }
         
+        NSString *badArgumentReason = isInFJSRuntimeCall ? nil : [self reasonArgumentsCantBePassed:arguments toSymbol:functionSymbol];
+        if (badArgumentReason) {
+            [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:badArgumentReason userInfo:nil]];
+            return [FJSValue valueWithUndefinedInRuntime:_runtime];
+        }
+        
         NSMutableArray *coercedArguments = [NSMutableArray array];
         NSInteger currentArgIndex = 0;
         for (FJSValue *v in arguments) {
@@ -133,7 +253,7 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
                 FJSSymbol *argSymbol = [[functionSymbol arguments] objectAtIndex:currentArgIndex];
                 FMAssert([argSymbol runtimeType]);
                 
-                if ([v isJSNative]) {
+                if ([v isJSNative] && ![[argSymbol runtimeType] hasPrefix:@"{"]) {
                     [v pushJSValueToNativeType:[argSymbol runtimeType]];
                 }
                 
@@ -149,6 +269,7 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         // Invoke
         @try {
             [invocation invoke];
+            [self retainObjectsReturnedInArguments:arguments];
         }
         @catch (NSException *exception) {
             [_runtime reportNSException:exception];
@@ -180,7 +301,8 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
                 returnFValue = [FJSValue valueWithClass:(__bridge Class)cfobject inRuntime:_runtime];
             }
             else {
-                returnFValue = isInFJSRuntimeCall ? (__bridge id)cfobject : [FJSValue valueWithInstance:cfobject inRuntime:_runtime];
+                // This hands back cfobject itself if it's already an FJSValue, which is what the inFJSRuntime: methods return.
+                returnFValue = [FJSValue valueWithInstance:cfobject inRuntime:_runtime];
             }
             
             // An init/new/copy method returning an ObjC object hands us a +1 nobody in JS can release, so consume it here.
@@ -205,8 +327,7 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
     }
     @catch (NSException *e) {
         [_runtime reportNSException:e];
-        assert(NO);
-        return NULL;
+        return [FJSValue valueWithUndefinedInRuntime:_runtime];
     }
     
     
@@ -246,13 +367,22 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         FJSSymbol *jsSymbol = [v symbol];
         
         if ([v isJSNative]) {
-            
+        
         }
         else if ([v isClass] && ([[argSym runtimeType] isEqualToString:@"#"] || FJSRuntimeTypeIsObject([argSym runtimeType]))) {
             // A Class value's symbol is the class symbol from bridgesupport, which has no runtime type. Classes are objects too, so let them through for @ as well.
         }
         else if ([self canUnboxArgument:v forSymbol:argSym]) {
             // We'll turn this into the right kind of number when the arguments are built.
+        }
+        else if ([self canConvertStringArgument:v forSymbol:argSym]) {
+            // Same with this one.
+        }
+        else if ([v isInstance] && [[argSym runtimeType] isEqualToString:@"B"]) {
+            // And this one.
+        }
+        else if ([v isBlock] && FJSRuntimeTypeIsObject([argSym runtimeType])) {
+            // Blocks get a symbol without a runtime type once they've been called.
         }
         else if (jsSymbol) {
             
@@ -270,17 +400,10 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
                     }
                 }
                 
-                if (!looksReasonable && [symbolRTType hasPrefix:@"{C"]) {
-                    // This is a horrible hack. How can we fix the general case for this?
-                    // got {CGSize=dd} when {CGSize="width"d"height"d} was needed.
-                    NSString *cleanedSymbolRTType = symbolRTType;
-                    cleanedSymbolRTType = [cleanedSymbolRTType stringByReplacingOccurrencesOfString:@"\"width\"" withString:@""];
-                    cleanedSymbolRTType = [cleanedSymbolRTType stringByReplacingOccurrencesOfString:@"\"height\"" withString:@""];
-                    cleanedSymbolRTType = [cleanedSymbolRTType stringByReplacingOccurrencesOfString:@"\"x\"" withString:@""];
-                    cleanedSymbolRTType = [cleanedSymbolRTType stringByReplacingOccurrencesOfString:@"\"y\"" withString:@""];
-                    if ([[argSym runtimeType] isEqualToString:cleanedSymbolRTType]) {
-                        looksReasonable = YES;
-                    }
+                if (!looksReasonable && [symbolRTType hasPrefix:@"{"]) {
+                    // Structs from inside another struct (rect.size) have the names of the fields in their type.
+                    // got {CGSize="width"d"height"d} when {CGSize=dd} was needed.
+                    looksReasonable = [[argSym runtimeType] isEqualToString:FJSTypeByRemovingFieldNames(symbolRTType)];
                 }
                 
                 
@@ -391,7 +514,12 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         }
     }
     
-    
+    if (![functionSymbol arguments] && [_args count]) {
+        // checkArgumentsWithSymbol: doesn't know the difference between no arguments, and not knowing about the arguments.
+        NSString *reason = [NSString stringWithFormat:@"%@ doesn't take any arguments, but JavaScript passed %lu", [_f isBlock] ? @"The block" : [functionSymbol name], (unsigned long)[_args count]];
+        [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+        return [FJSValue valueWithUndefinedInRuntime:_runtime];
+    }
     
     NSError *argsErr = nil;
     if (![self checkArgumentsWithSymbol:functionSymbol usingArguments:_args isFJSRuntimeCall:NO error:&argsErr]) {
@@ -406,10 +534,17 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
     }
     
 
+    NSString *badArgumentReason = [self reasonArgumentsCantBePassed:_args toSymbol:functionSymbol];
+    if (badArgumentReason) {
+        [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:badArgumentReason userInfo:nil]];
+        return [FJSValue valueWithUndefinedInRuntime:_runtime];
+    }
+    
     if (!callAddress) {
-        debug(@"Can't find call address for '%@'", [functionSymbol name]);
-        FMAssert(NO);
-        return nil;
+        // It's in the bridgesupport file, but not on this version of the OS.
+        NSString *reason = [NSString stringWithFormat:@"Can't find the function %@", [functionSymbol name]];
+        [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+        return [FJSValue valueWithUndefinedInRuntime:_runtime];
     }
     
     FMAssert(_runtime);
@@ -445,7 +580,7 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
             FJSSymbol *argSym = [[[_f symbol] arguments] objectAtIndex:symbolArgIndex];
             assert(argSym);
             
-            if ([arg isJSNative]) {
+            if ([arg isJSNative] && ![[argSym runtimeType] hasPrefix:@"{"]) {
                 // Convert this to the argSymTupe?
                 [arg pushJSValueToNativeType:[argSym runtimeType]];
                 [arg setSymbol:argSym];
@@ -460,9 +595,10 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
             }
             
             FJSValue *argumentValue = [self argumentValue:arg coercedForSymbol:argSym keepingAlive:coercedArguments];
-            ffi_type *type         = [argumentValue FFITypeWithHint:[argSym runtimeType]];
+            // Go by the argument's type for structs, since the value's type can have field names in it.
+            ffi_type *type         = [argumentValue isStruct] ? [FJSFFI ffiTypeForStructure:[argSym runtimeType]] : [argumentValue FFITypeWithHint:[argSym runtimeType]];
             ffiArgs[ffiArgIndex]   = type;
-            ffiValues[ffiArgIndex] = [argumentValue objectStorage];
+            ffiValues[ffiArgIndex] = [argumentValue objectStorageForSymbol:argSym];
             //[FJSFFI describeFFIType:type];
         }
     }
@@ -479,11 +615,13 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         
         @try {
             ffi_call(&cif, (void(*)(void))callAddress, returnStorage, ffiValues);
+            [self retainObjectsReturnedInArguments:_args];
             
             returnValue = [returnValue valueByRetainingReturnedObject];
         }
         @catch (NSException *e) {
             [_runtime reportNSException:e];
+            [returnValue forgetReturnedValue];
             returnValue = nil;
         }
         
@@ -640,9 +778,11 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         FJSFFIStructureLookup = [NSMutableDictionary dictionary];
     });
     
-    NSValue *v = [FJSFFIStructureLookup objectForKey:structEncoding];
-    if (v) {
-        return [v pointerValue];
+    @synchronized (self) {
+        NSValue *v = [FJSFFIStructureLookup objectForKey:structEncoding];
+        if (v) {
+            return [v pointerValue];
+        }
     }
     
     FMAssert([structEncoding hasPrefix:@"{"]);

@@ -801,6 +801,37 @@ typedef struct {
     [rt shutdown];
 }
 
+- (void)testPassingNestedStructToFunction {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    [rt setExceptionHandler:^(FJSRuntime * _Nonnull runtime, NSException * _Nonnull exception) {
+        XCTFail(@"Unexpected exception: %@", exception);
+    }];
+    
+    XCTAssertEqualObjects([[rt evaluateScript:@"NSStringFromPoint(CGRectMake(1, 2, 3, 4).origin)"] toObject], NSStringFromPoint(NSMakePoint(1, 2)));
+    XCTAssertEqualObjects([[rt evaluateScript:@"NSStringFromSize(CGRectMake(1, 2, 3, 4).size)"] toObject], NSStringFromSize(NSMakeSize(3, 4)));
+    
+    [rt shutdown];
+}
+
+- (void)testStructPointersToFunction {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    [rt setExceptionHandler:^(FJSRuntime * _Nonnull runtime, NSException * _Nonnull exception) {
+        XCTFail(@"Unexpected exception: %@", exception);
+    }];
+    
+    // This used to write the rects on top of the FJSPointers.
+    FJSValue *v = [rt evaluateScript:@"var slice = NSMakeRect(0, 0, 0, 0); var rest = NSMakeRect(0, 0, 0, 0);"
+                                      "NSDivideRect(NSMakeRect(0, 0, 100, 50), FJSPointer.pointerWithValue(slice), FJSPointer.pointerWithValue(rest), 10, NSMinXEdge);"
+                                      "slice.size.width + ':' + rest.size.width"];
+    XCTAssertEqualObjects([v toObject], @"10:90");
+    
+    [rt shutdown];
+}
+
 - (void)testNestedStructOutlivesItsParent {
     
     FJSRuntime *rt = [FJSRuntime new];

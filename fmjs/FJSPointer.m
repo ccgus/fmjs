@@ -35,6 +35,12 @@
 
 + (id)pointerWithValue:(FJSValue*)v inFJSRuntime:(FJSRuntime*)rt {
     
+    if ([v isJSNative]) {
+        // There's no C memory behind a JavaScript value for us to point to.
+        [rt reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:@"FJSPointer.pointerWithValue() needs a native value, like a struct." userInfo:nil]];
+        return [FJSValue valueWithNullInRuntime:rt];
+    }
+    
     FJSPointer *p = [FJSPointer new];
     
     p->ptr = [v objectStorage];
@@ -42,6 +48,12 @@
     [p setPtrValue:v];
     
     return [FJSValue valueWithInstance:(__bridge CFTypeRef _Nonnull)(p) inRuntime:rt];
+}
+
+- (void)retainReturnedObject {
+    if (cValue.type == _C_ID) {
+        [self setReturnedObject:(__bridge id)cValue.value.pointerValue];
+    }
 }
 
 - (long long)toInt {

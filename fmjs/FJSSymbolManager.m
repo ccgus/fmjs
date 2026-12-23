@@ -62,11 +62,14 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
 
 - (NSArray*)symbolNames {
     
-    if ([_symNames count] != [_symbols count]) {
-        _symNames = [[_symbols allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    @synchronized (self) {
+        
+        if ([_symNames count] != [_symbols count]) {
+            _symNames = [[_symbols allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        }
+        
+        return _symNames;
     }
-    
-    return _symNames;
 }
 
 - (void)addSymbol:(FJSSymbol*)symbol {
@@ -77,12 +80,12 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
         return;
     }
     
-    if ([_symbols objectForKey:[symbol name]]) {
-        NSLog(@"addSymbol: replacing symbol %@", [symbol name]);
-        FMAssert(NO);
-    }
-    
     @synchronized (self) {
+        
+        if ([_symbols objectForKey:[symbol name]]) {
+            NSLog(@"addSymbol: replacing symbol %@", [symbol name]);
+            FMAssert(NO);
+        }
         
         [_symbols setObject:symbol forKey:[symbol name]];
         
@@ -104,11 +107,14 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
 
 - (void)parseBridgeString:(NSString*)str {
     
-    NSXMLParser *p = [[NSXMLParser alloc] initWithData:[str dataUsingEncoding:NSUTF8StringEncoding]];
-    
-    [p setDelegate:self];
-    
-    [p parse];
+    @synchronized (self) {
+        
+        NSXMLParser *p = [[NSXMLParser alloc] initWithData:[str dataUsingEncoding:NSUTF8StringEncoding]];
+        
+        [p setDelegate:self];
+        
+        [p parse];
+    }
 }
 
 - (void)parserDidStartDocument:(NSXMLParser *)parser {

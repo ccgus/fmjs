@@ -424,6 +424,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
             }
             
             JSValueRef *jsArgumentsArray = nil;
+            JSGlobalContextRef context = self->_jsContext;
             NSUInteger argumentsCount = [arguments count];
             if (argumentsCount) {
                 jsArgumentsArray = calloc(argumentsCount, sizeof(JSValueRef));
@@ -433,6 +434,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
                     
                     FJSValue *v = [FJSValue valueWithInstance:(__bridge CFTypeRef)(argument) inRuntime:self];
                     jsArgumentsArray[i] = [v JSValueRef];
+                    JSValueProtect(context, jsArgumentsArray[i]); // The garbage collector can't see into malloced memory.
                 }
             }
             
@@ -443,6 +445,9 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
             //debug(@"called");
             
             if (jsArgumentsArray) {
+                for (NSUInteger i = 0; i < argumentsCount; i++) {
+                    JSValueUnprotect(context, jsArgumentsArray[i]);
+                }
                 free(jsArgumentsArray);
             }
             
@@ -619,8 +624,9 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
     
     @try {
         
-        id fn = self[@"__filename"];
-        id dn = self[@"__dirname"];
+        // These are put back when the script is done. Until then we've got the only references to them, so keep the garbage collector away.
+        FJSValue *fn = [self[@"__filename"] protect];
+        FJSValue *dn = [self[@"__dirname"] protect];
         
         self[@"__filename"] = [sourceURL path];
         self[@"__dirname"]  = [[sourceURL URLByDeletingLastPathComponent] path];
@@ -646,6 +652,8 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
         self[@"__filename"] = [fn isUndefined] || [fn isNull] ? nil : fn;
         self[@"__dirname"]  = [dn isUndefined] || [dn isNull] ? nil : dn;
         
+        [fn unprotect];
+        [dn unprotect];
         
         returnValue = [FJSValue valueWithJSValueRef:result inRuntime:self];
     }
@@ -728,6 +736,10 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
     
     FMAssert(r);
     
+    if (![value jsValRef]) {
+        [value setJsValRef:r]; // FJS_finalize clears this out when the garbage collector takes r away.
+    }
+    
     return r;
 }
 
@@ -767,8 +779,8 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
             
             [_currentlyLoadingModuleURL addObject:scriptURL];
             
-            id fn = self[@"__filename"];
-            id dn = self[@"__dirname"];
+            FJSValue *fn = [self[@"__filename"] protect];
+            FJSValue *dn = [self[@"__dirname"] protect];
             
             // __filename and __dirname are node things. I wish we could pass them in as arguments, but I can't seem to massage the js so that'll happen.
             self[@"__filename"] = [scriptURL path];
@@ -805,8 +817,14 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
 #endif
             
             
+            [moduleValue protect]; // Setting these can kick off a garbage collection.
+            
             self[@"__filename"] = [fn isUndefined] || [fn isNull] ? nil : fn;
             self[@"__dirname"]  = [dn isUndefined] || [dn isNull] ? nil : dn;
+            
+            [moduleValue unprotect];
+            [fn unprotect];
+            [dn unprotect];
             
             [_currentlyLoadingModuleURL removeLastObject];
             

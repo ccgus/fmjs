@@ -63,6 +63,13 @@ static size_t FJSRoundUpToAlignment(size_t offset, size_t alignment) {
 
 - (void)parseStruct {
     
+    @synchronized (self) {
+        [self parseStructLocked];
+    }
+}
+
+- (void)parseStructLocked {
+    
     if (!_structSymbols) {
         
         // _runtimeType is in the format of {CGPoint="x"d"y"d}
@@ -559,6 +566,8 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
         [[methodSymbol arguments] addObject:argument];
     }
     
+    [methodSymbol unmangleArgs]; // {_NSRange=QQ} -> {NSRange=QQ}, same as methods and functions.
+    
     return methodSymbol;
 }
 
@@ -576,6 +585,14 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
 }
 
 + (nullable FJSSymbol*)symbolForName:(NSString*)name inObject:(nullable id)object {
+    
+    // Every runtime shares the one symbol manager, and symbols are filled in as they're asked for.
+    @synchronized ([FJSSymbolManager sharedManager]) {
+        return [self lockedSymbolForName:name inObject:object];
+    }
+}
+
++ (nullable FJSSymbol*)lockedSymbolForName:(NSString*)name inObject:(nullable id)object {
     
     if (!object) {
         // This is just a simple lookup.
@@ -622,7 +639,9 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
     
     cftype = [cftype stringByReplacingOccurrencesOfString:@"^{__" withString:@"^{"];
     
-    return [[[FJSSymbolManager sharedManager] cfTypeToSymbolLUT] objectForKey:cftype];
+    @synchronized ([FJSSymbolManager sharedManager]) {
+        return [[[FJSSymbolManager sharedManager] cfTypeToSymbolLUT] objectForKey:cftype];
+    }
 }
 
 // Cocoa's ownership rule: a selector is in the init/new/copy/mutableCopy family when it starts with that

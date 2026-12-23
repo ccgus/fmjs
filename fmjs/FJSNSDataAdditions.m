@@ -91,6 +91,10 @@ static size_t FJSTypedArrayElementSize(JSTypedArrayType type) {
 
 - (FJSValue*)toTypedArray:(JSTypedArrayType)type runtime:(FJSRuntime*)runtime {
     
+    if (!runtime) {
+        return nil;
+    }
+    
     if (type == kJSTypedArrayTypeArrayBuffer) { // It's in the list of types, but JSObjectMakeTypedArray doesn't make them.
         return [self toArrayBufferInFJSRuntime:runtime];
     }
@@ -106,7 +110,7 @@ static size_t FJSTypedArrayElementSize(JSTypedArrayType type) {
 
 - (FJSValue*)toTypedArrayNoCopy:(JSTypedArrayType)type runtime:(FJSRuntime*)runtime {
     
-    if (![self length]) {
+    if (!runtime || ![self length]) {
         return [self toTypedArray:type runtime:runtime]; // There aren't any bytes to share, and JSC won't take NULL for them.
     }
     

@@ -201,7 +201,7 @@ static NSString *FJSStringByEscapingFormat(NSString *format) {
     return type == _C_STRUCT_B || type == _C_SEL || type == _C_CHARPTR || FJSTypeEncodingIsNumeric(type);
 }
 
-// ^@, ^d, ^^{CFError}, and so on. Not ^v or ^{CFString=}, since an object is a fine thing to pass for those.
+// ^@, ^d, ^{NSRange=QQ}, ^^{CFError}, and so on. Not ^v or ^{CFString=}, since an object is a fine thing to pass for those.
 static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
     
     if ([runtimeType length] < 2 || ![runtimeType hasPrefix:@"^"]) {
@@ -209,7 +209,53 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
     }
     
     char type = [runtimeType characterAtIndex:1];
+    if (type == _C_STRUCT_B) {
+        // NSDecimal comes across as ^{?}, so we don't know how big it is. But it's not something you'd pass an object for.
+        return [runtimeType hasPrefix:@"^{?"] || FJSSizeOfType([runtimeType substringFromIndex:1]) > 0;
+    }
+    
     return type == _C_ID || type == _C_CLASS || type == _C_PTR || FJSTypeEncodingIsNumeric(type);
+}
+
+// CoreGraphics doesn't look at what it's given before using it, so CGPathIsEmpty(NSDate.date()) would go off into the weeds.
+// This is only for the CG types. The toll-free bridged ones are happy to take a number of different things.
+static BOOL FJSIsWrongCGType(id object, FJSSymbol *argSymbol) {
+    
+    NSString *runtimeType = [argSymbol runtimeType];
+    if (!object || ![runtimeType hasPrefix:@"^{CG"]) {
+        return NO;
+    }
+    
+    NSString *functionName = [[FJSSymbol symbolForCFType:runtimeType] typeIDFunctionName];
+    CFTypeID (*typeIDFunction)(void) = [functionName length] ? (CFTypeID (*)(void))dlsym(RTLD_DEFAULT, [functionName UTF8String]) : NULL;
+    
+    return typeIDFunction && CFGetTypeID((__bridge CFTypeRef)object) != typeIDFunction();
+}
+
+// Whoever we're calling is going to write to the pointer, so there needs to be enough room for it, and an objectPointer() needs to end up with an object.
+static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runtimeType) {
+    
+    if ([runtimeType length] < 2 || ![runtimeType hasPrefix:@"^"]) {
+        return nil;
+    }
+    
+    NSString *pointeeType = [runtimeType substringFromIndex:1];
+    char type = [pointeeType characterAtIndex:0];
+    size_t size = FJSSizeOfType(pointeeType);
+    
+    if (type == _C_STRUCT_B && (![pointer ptrValue] || size > pointer->size)) {
+        return [NSString stringWithFormat:@"FJSPointer.pointerWithValue() with the right kind of struct is needed for %@.", runtimeType];
+    }
+    
+    if (size > pointer->size) {
+        return [NSString stringWithFormat:@"The FJSPointer is too small for %@.", runtimeType];
+    }
+    
+    if (pointer->cValue.type == _C_ID && (FJSTypeEncodingIsNumeric(type) || type == _C_SEL || type == _C_CHARPTR)) {
+        return [NSString stringWithFormat:@"FJSPointer.valuePointer() is needed for %@, not an objectPointer().", runtimeType];
+    }
+    
+    return nil;
 }
 
 // This is on top of what checkArgumentsWithSymbol: does. It's separate because objects which implement doFJSFunction:… get to see their arguments no matter what they are.
@@ -233,7 +279,30 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A block was needed.", idx];
         }
         
-        if (FJSTypeIsPointerToValue([argSymbol runtimeType]) && ![v isJSNative] && [v isInstance] && [v instance] && ![[v instance] isKindOfClass:[FJSPointer class]]) {
+        if (![v isJSNative] && ([v isInstance] || [v isClass] || [v isBlock]) && FJSIsWrongCGType([v instance], argSymbol)) {
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got %@ when %@ was needed.", idx, NSStringFromClass([[v instance] class]), [argSymbol runtimeType]];
+        }
+        
+        if ([[argSymbol runtimeType] hasPrefix:@"["] && ![v isNull] && ![v isUndefined]) {
+            // uuid_t is [16C], which is a pointer to 16 bytes by the time it's an argument.
+            FJSPointer *pointer = ![v isJSNative] && [v isInstance] && [[v instance] isKindOfClass:[FJSPointer class]] ? [v instance] : nil;
+            size_t size = FJSSizeOfType([argSymbol runtimeType]);
+            if (!pointer || !size || size > pointer->size) {
+                return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A FJSPointer with room for %@ was needed.", idx, [argSymbol runtimeType]];
+            }
+        }
+        
+        if (![v isJSNative] && [v isInstance] && [[v instance] isKindOfClass:[FJSPointer class]]) {
+            NSString *reason = FJSReasonPointerCantBeUsed([v instance], [argSymbol runtimeType]);
+            if (reason) {
+                return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. %@", idx, reason];
+            }
+        }
+        else if ([[argSymbol runtimeType] length] > 1 && [[argSymbol runtimeType] hasPrefix:@"^"] && FJSTypeEncodingIsNumeric([[argSymbol runtimeType] characterAtIndex:1]) && [v isJSNative] && [v toBOOL]) {
+            // Something like [1, 2] for a double *. We used to send along NULL.
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got a JavaScript value when a FJSPointer or null was needed for %@.", idx, [argSymbol runtimeType]];
+        }
+        else if (FJSTypeIsPointerToValue([argSymbol runtimeType]) && ![v isJSNative] && ([v isInstance] || [v isClass] || [v isBlock]) && [v instance]) {
             // Something like an NSError **, which would be written right on top of the object.
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got an object (%@) when a FJSPointer was needed for %@.", idx, NSStringFromClass([[v instance] class]), [argSymbol runtimeType]];
         }
@@ -249,11 +318,20 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
 }
 
 // Methods like contentsOfDirectoryAtPath:error: hand back autoreleased objects. The script might not look at it till later.
-- (void)retainObjectsReturnedInArguments:(NSArray *)arguments {
+- (void)retainObjectsReturnedInArguments:(NSArray *)arguments ofSymbol:(FJSSymbol *)functionSymbol {
     
+    NSUInteger idx = 0;
     for (FJSValue *v in arguments) {
+        
+        NSString *type = idx < [[functionSymbol arguments] count] ? [[[functionSymbol arguments] objectAtIndex:idx] runtimeType] : nil;
+        idx++;
+        
         if ([v isKindOfClass:[FJSValue class]] && ![v isJSNative] && [v isInstance] && [[v instance] isKindOfClass:[FJSPointer class]]) {
             [(FJSPointer *)[v instance] retainReturnedObject];
+            
+            if ([type length] == 2 && [type hasPrefix:@"^"] && FJSTypeEncodingIsNumeric([type characterAtIndex:1])) {
+                [(FJSPointer *)[v instance] setReturnedValueType:[type characterAtIndex:1]];
+            }
         }
     }
 }
@@ -317,7 +395,29 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
         
         NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:methodSignature];
         
-        [invocation retainArguments];
+        
+        BOOL hasOutputBuffer = NO;
+        for (NSUInteger idx = 0; idx < [arguments count] && !isInFJSRuntimeCall && idx + 2 < [methodSignature numberOfArguments]; idx++) {
+            
+            const char *type = [methodSignature getArgumentTypeAtIndex:idx + 2];
+            if (type[0] == _C_ARY_B) {
+                // setArgument:atIndex: takes the whole app down for these, no matter what it's given.
+                NSString *reason = [NSString stringWithFormat:@"%@ can't be called, because argument %ld is an array (%s).", methodName, idx, type];
+                [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+                return [FJSValue valueWithUndefinedInRuntime:_runtime];
+            }
+            
+            FJSValue *v = [arguments objectAtIndex:idx];
+            if (FJSTypeIsCharPointerOrArray([NSString stringWithUTF8String:type]) && ![v isJSNative] && [v isInstance] && [[v instance] isKindOfClass:[FJSPointer class]]) {
+                hasOutputBuffer = YES;
+            }
+        }
+        
+        // retainArguments makes a copy of any char *, which is only as big as the string that's already in there. That's no good if it's a buffer which is about to be written to, like the uuid_t for getUUIDBytes:.
+        // The FJSValues are holding on to everything while the call is made anyway.
+        if (!hasOutputBuffer) {
+            [invocation retainArguments];
+        }
         [invocation setTarget:object];
         [invocation setSelector:selector];
         
@@ -365,7 +465,7 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
         // Invoke
         @try {
             [invocation invoke];
-            [self retainObjectsReturnedInArguments:arguments];
+            [self retainObjectsReturnedInArguments:arguments ofSymbol:functionSymbol];
         }
         @catch (NSException *exception) {
             [_runtime reportNSException:exception];
@@ -437,7 +537,10 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
     
     size_t functionArgumentCount = [[functionSymbol arguments] count];
     if ([functionSymbol arguments] && ([args count] != functionArgumentCount)) {
-        NSString *reason = [NSString stringWithFormat:@"Method %@ requires %lu %@, but JavaScript passed %zd %@", [functionSymbol name], functionArgumentCount, (functionArgumentCount == 1 ? @"argument" : @"arguments"), [args count], ([args count] == 1 ? @"argument" : @"arguments")];
+        // The runtime gets added to the end of the arguments for inFJSRuntime: methods, but the script doesn't know about that.
+        size_t neededCount = isFJSRuntimeCall && functionArgumentCount ? functionArgumentCount - 1 : functionArgumentCount;
+        size_t passedCount = isFJSRuntimeCall && [args count] ? [args count] - 1 : [args count];
+        NSString *reason = [NSString stringWithFormat:@"Method %@ requires %zu %@, but JavaScript passed %zu %@", [functionSymbol name], neededCount, (neededCount == 1 ? @"argument" : @"arguments"), passedCount, (passedCount == 1 ? @"argument" : @"arguments")];
         
         if (outError) {
             *outError = [NSError errorWithDomain:FMJavaScriptExceptionName code:1 userInfo:@{NSLocalizedDescriptionKey : reason}];
@@ -716,7 +819,7 @@ static BOOL FJSTypeIsPointerToValue(NSString *runtimeType) {
         
         @try {
             ffi_call(&cif, (void(*)(void))callAddress, returnStorage, ffiValues);
-            [self retainObjectsReturnedInArguments:_args];
+            [self retainObjectsReturnedInArguments:_args ofSymbol:functionSymbol];
             
             returnValue = [returnValue valueByRetainingReturnedObject];
         }

@@ -231,6 +231,7 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     else if ([elementName isEqualToString:@"cftype"]) {
         _currentCFType = sym;
         [_currentCFType setIsCFType:YES];
+        [_currentCFType setTypeIDFunctionName:[attributeDict objectForKey:@"gettypeid_func"]];
         FMAssert(_currentCFType);
         FMAssert(type);
         if (_currentCFType && type) {

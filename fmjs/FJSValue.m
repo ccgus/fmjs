@@ -801,7 +801,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     
     // FIXME: Big problem- what if we're printing a CGRect? We need to push a native C value to an object."
     
-    if ([argSymbol isPointer] && [self isInstance] && [[self instance] isKindOfClass:[FJSPointer class]]) {
+    if (([argSymbol isPointer] || FJSTypeIsCharPointerOrArray([argSymbol runtimeType])) && [self isInstance] && [[self instance] isKindOfClass:[FJSPointer class]]) {
         FJSPointer *p = [self instance];
         // We get a compiler warning about stack addresses if we don't jump through these hoops.
         
@@ -840,13 +840,11 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             FJSSymbol *structInfoSym = [FJSSymbol symbolForName:name];
             _madePointerMemorySize = [structInfoSym structSize];
             
-            if (!_madePointerMemorySize) {
-                // Anonymous structs (NSOperatingSystemVersion is {?=qqq}) don't have a name to look up, so go by the encoding.
-                // We need the real size here, because whoever asked for the storage is going to write the whole struct to it.
-                NSUInteger encodedSize = 0;
-                NSGetSizeAndAlignment([[structSym runtimeType] UTF8String], &encodedSize, NULL);
-                _madePointerMemorySize = encodedSize;
-            }
+            // Anonymous structs (NSOperatingSystemVersion is {?=qqq}) don't have a name to look up, so go by the encoding. It also knows about arrays.
+            // We need the real size here, because whoever asked for the storage is going to write the whole struct to it.
+            NSUInteger encodedSize = 0;
+            NSGetSizeAndAlignment([[structSym runtimeType] UTF8String], &encodedSize, NULL);
+            _madePointerMemorySize = MAX(_madePointerMemorySize, encodedSize);
             
             FMAssert(_madePointerMemorySize);
             
@@ -1037,6 +1035,11 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     else if ([[[self symbol] runtimeType] hasPrefix:@"{CGPoint="]) {
         return NSStringFromPoint([self toCGPoint]);
     }
+    else if ([[[self symbol] runtimeType] hasPrefix:@"{NSRange="]) {
+        NSRange range = NSMakeRange(0, 0);
+        [self getStruct:&range size:sizeof(range)];
+        return NSStringFromRange(range);
+    }
     
     debug(@"[[self symbol] runtimeType]: '%@'", [[self symbol] runtimeType]);
     
@@ -1046,7 +1049,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
 - (nullable JSValueRef)toJSString {
     // TODO: check for numbers, etc, and convert them to the right JS type
     debug(@"_instance: %@", [self instance]);
-    JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)[[self instance] description]);
+    JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)FJSDescriptionOfObject([self instance]));
     JSValueRef value = JSValueMakeString([_runtime contextRef], string);
     JSStringRelease(string);
     return value;
@@ -1393,9 +1396,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     }
     
     if ([self isInstance] && [[self instance] isKindOfClass:[FJSPointer class]]) {
-        FJSPointer *p = [self instance];
-        FMAssert(p->ptr);
-        return p->cValue.value.doubleValue;
+        return [(FJSPointer *)[self instance] toDouble];
     }
     
     return FJSNaN(); // Dates, classes, structs, and functions. This is what JavaScript has for things which aren't numbers.
@@ -1411,10 +1412,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     }
     
     if ([self isInstance] && [[self instance] isKindOfClass:[FJSPointer class]]) {
-        FJSPointer *p = [self instance];
-        FMAssert(p->ptr);
-        
-        return p->cValue.value.longLongValue;
+        return [(FJSPointer *)[self instance] toInt];
     }
     
     if (FJSTypeEncodingIsNumeric(_cValue.type)) {

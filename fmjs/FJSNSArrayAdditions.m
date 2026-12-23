@@ -19,9 +19,10 @@
 
 // This should never be called, as it's handled in the runtime's - (JSValueRef)getProperty:inObject:exception:
 // But, we still want to define it, so that the runtime lookup will know it's there.
+// If someone does call it, it's because an array was passed to something that wanted a string. Act like we don't have it, same as any other array.
 - (NSUInteger)length {
-    FMAssert(NO);
-    return [self count];
+    [self doesNotRecognizeSelector:_cmd];
+    return 0;
 }
 
 @end

@@ -31,6 +31,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (assign) BOOL isPrintfFormat; // For arguments.
 @property (assign) BOOL isClassMethod;
 @property (assign) BOOL isCFType;
+@property (strong) NSString *typeIDFunctionName; // For CF types. CGPathGetTypeID, and so on.
 @property (assign) BOOL cfTypeReturnsRetained;
 
 - (void)addArgument:(FJSSymbol*)sym;

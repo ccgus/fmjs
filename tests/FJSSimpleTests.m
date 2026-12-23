@@ -379,6 +379,10 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
 
 @implementation FJSBridgeEdgeCases
 
+- (id)createThing {
+    return [NSMutableArray array];
+}
+
 - (id)objectAtIndexedSubscript:(NSUInteger)idx {
     return [@[@"zero"] objectAtIndex:idx]; // Throws when it's out of bounds.
 }
@@ -3246,6 +3250,170 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
         const char bytes[] = {1, 2, 3};
         XCTAssertEqualObjects([[runtime evaluateScript:@"NSData.dataFromTypedArray(new Uint8Array([1, 2, 3]).buffer)"] toObject], [NSData dataWithBytes:bytes length:3]);
         XCTAssertEqual([[runtime evaluateScript:@"NSData.data().toTypedArrayNoCopyOfType(Uint8Array).length"] toInt], 0);
+    }
+    
+    [runtime shutdown];
+}
+
+- (void)testPointersOfTheWrongKind {
+    
+    // All of these used to write over memory they didn't own, or treat whatever was in there as an object.
+    NSArray *scripts = @[
+        @"NSAttributedString.alloc().initWithString('abc').attributesAtIndex_effectiveRange(0, FJSPointer.valuePointer());",
+        @"NSAttributedString.alloc().initWithString('abc').attributesAtIndex_effectiveRange(0, NSDate.date());",
+        @"NSDivideRect(CGRectMake(0, 0, 10, 10), FJSPointer.valuePointer(), FJSPointer.valuePointer(), 2, 0);",
+        @"NSDivideRect(CGRectMake(0, 0, 10, 10), FJSPointer.pointerWithValue(CGSizeMake(1, 1)), FJSPointer.pointerWithValue(CGSizeMake(1, 1)), 2, 0);",
+        @"NSScanner.scannerWithString('4.5').scanDecimal(FJSPointer.valuePointer());",
+        @"NSScanner.scannerWithString('42').scanInt(FJSPointer.objectPointer());",
+        @"NSFileManager.defaultManager().fileExistsAtPath_isDirectory('/tmp', FJSPointer.objectPointer());",
+        @"CGPathCreateWithRect(CGRectMake(0, 0, 1, 1), NSDate.date());",
+        @"CGColorCreate(CGColorSpaceCreateDeviceRGB(), [1, 0, 0, 1]);",
+        @"CGPathIsEmpty(NSDate.date());",
+        @"NSScanner.scannerWithString('42').scanDecimal(NSArray.arrayWithObject('q'));",
+        @"NSUUID.UUID().getUUIDBytes(FJSPointer.valuePointer());",
+        @"NSUUID.UUID().getUUIDBytes(NSMutableData.dataWithLength(16));",
+        @"NSUUID.UUID().getUUIDBytes('abc');",
+        @"CGColorSpaceGetName(NSDate.date());",
+    ];
+    
+    for (NSString *script in scripts) {
+        
+        NSMutableArray *exceptions = [NSMutableArray array];
+        FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+        
+        [runtime evaluateScript:script];
+        XCTAssertEqual([exceptions count], 1, @"%@ %@", script, exceptions);
+        XCTAssertTrue([[exceptions firstObject] containsString:@"wrong type"], @"%@ %@", script, exceptions);
+        
+        [runtime shutdown];
+    }
+}
+
+- (void)testPointersOfTheRightKind {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    XCTAssertEqual([[runtime evaluateScript:@"var p = FJSPointer.valuePointer(); NSScanner.scannerWithString('-42').scanInt(p); p.toInt()"] toInt], -42);
+    XCTAssertEqual([[runtime evaluateScript:@"p = FJSPointer.valuePointer(); NSScanner.scannerWithString('-42').scanInteger(p); p.toDouble()"] toDouble], -42);
+    XCTAssertEqual([[runtime evaluateScript:@"p = FJSPointer.valuePointer(); NSScanner.scannerWithString('4.5').scanFloat(p); p.toFloat()"] toDouble], 4.5);
+    XCTAssertEqual([[runtime evaluateScript:@"p = FJSPointer.valuePointer(); NSScanner.scannerWithString('4.5').scanDouble(p); p.toDouble()"] toDouble], 4.5);
+    
+    // The same pointer can be used for different things.
+    XCTAssertEqual([[runtime evaluateScript:@"NSScanner.scannerWithString('7').scanInt(p); p.toInt()"] toInt], 7);
+    
+    // uuid_t is an array. This used to write to a copy of the buffer, which was way too small.
+    XCTAssertTrue([[runtime evaluateScript:@"var u = NSUUID.UUID(); p = FJSPointer.pointerWithValue(CGSizeMake(0, 0)); u.getUUIDBytes(p); NSUUID.alloc().initWithUUIDBytes(p).isEqual(u)"] toBOOL]);
+    [runtime evaluateScript:@"u = null;"];
+    
+    XCTAssertTrue([[runtime evaluateScript:@"CGPathIsEmpty(CGPathCreateMutable())"] toBOOL]);
+    XCTAssertEqual([[runtime evaluateScript:@"CGColorGetAlpha(CGColorCreateGenericRGB(1, 0, 0, .5))"] toDouble], .5);
+    
+    [runtime evaluateScript:@"p = null;"];
+    [runtime shutdown];
+}
+
+- (void)testArrayAsString {
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    
+    [runtime evaluateScript:@"NSClassFromString([1, 2]);"]; // This used to assert.
+    [runtime evaluateScript:@"NSString.stringWithString('abc').hasPrefix([1, 2]);"];
+    XCTAssertEqual([exceptions count], 2, @"%@", exceptions);
+    
+    [runtime shutdown];
+}
+
+- (void)testMutableArrayLength {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"var a = NSMutableArray.array(); a.push('a'); a.push('b'); a.push('c'); a.push('d'); a.componentsJoinedByString('')"] toObject], @"abcd");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"a.pop(); a.componentsJoinedByString('')"] toObject], @"abc");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"a.splice(0, 1); a.componentsJoinedByString('')"] toObject], @"bc");
+    XCTAssertEqual([[runtime evaluateScript:@"a.length = 0; a.count()"] toInt], 0);
+    [runtime evaluateScript:@"a = null;"];
+    [runtime shutdown];
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    [runtime evaluateScript:@"NSArray.arrayWithObject('a').push('b');"];
+    [runtime evaluateScript:@"NSMutableArray.array().length = 5;"];
+    XCTAssertEqual([exceptions count], 2, @"%@", exceptions);
+    [runtime shutdown];
+}
+
+- (void)testDeleteFromDictionary {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{@"a": @1, @"b": @2}];
+    
+    runtime[@"d"] = d;
+    [runtime evaluateScript:@"delete d.a; delete d['nope'];"];
+    XCTAssertEqualObjects(d, @{@"b": @2});
+    
+    runtime[@"d"] = nil;
+    [runtime shutdown];
+}
+
+- (void)testCreateMethodsAreNotRetained {
+    
+    __weak id weakThing = nil;
+    id thing = nil;
+    
+    @autoreleasepool {
+        FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+        runtime[@"edge"] = [FJSBridgeEdgeCases new];
+        
+        thing = [[runtime evaluateScript:@"edge.createThing()"] toObject];
+        weakThing = thing;
+        
+        for (NSInteger i = 0; i < 50; i++) {
+            [runtime evaluateScript:@"'' + edge.createThing(); null;"];
+        }
+        
+        runtime[@"edge"] = nil;
+        [runtime shutdown];
+    }
+    
+    XCTAssertNotNil(weakThing); // We're still holding on to it, so it had better be there.
+    XCTAssertEqualObjects(thing, @[]);
+}
+
+- (void)testDescriptionThatIsNotAString {
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"'' + NSException.exceptionWithName_reason_userInfo('a', NSNumber.numberWithInt(3), null)"] toObject], @"3");
+    XCTAssertEqual([exceptions count], 0);
+    
+    [runtime evaluateScript:@"throw NSException.exceptionWithName_reason_userInfo('a', NSNumber.numberWithInt(3), null);"];
+    XCTAssertEqualObjects(exceptions, @[@"3"]);
+    
+    [runtime shutdown];
+}
+
+- (void)testDatabaseQueriesWithoutArguments {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    @autoreleasepool {
+        [runtime evaluateScript:@"var db = FJSDatabase.databaseWithPath(null); db.open(); db.executeUpdate('create table t (a integer, b text)');"];
+        XCTAssertTrue([[runtime evaluateScript:@"db.executeUpdate(\"insert into t values (5, 'five')\")"] toBOOL]);
+        XCTAssertEqual([[runtime evaluateScript:@"db.intForQuery('select a from t')"] toInt], 5);
+        XCTAssertEqualObjects([[runtime evaluateScript:@"db.stringForQuery('select b from t')"] toObject], @"five");
+        XCTAssertEqual([[runtime evaluateScript:@"db.intForQuery('select a from t where a = 99')"] toInt], 0);
+        
+        // These have something to bind, and nothing to bind to it. They'd read off the end of the arguments.
+        XCTAssertNil([[runtime evaluateScript:@"db.executeQuery('select ?')"] toObject]);
+        XCTAssertFalse([[runtime evaluateScript:@"db.executeUpdate('insert into t values (?, ?)')"] toBOOL]);
+        XCTAssertEqual([[runtime evaluateScript:@"db.intForQuery('select ?')"] toInt], 0);
+        
+        XCTAssertTrue([[runtime evaluateScript:@"db.executeUpdate_withArgumentsInArray('insert into t values (?, ?)', [6, 'six'])"] toBOOL]);
+        XCTAssertEqual([[runtime evaluateScript:@"db.intForQuery('select count(*) from t')"] toInt], 2);
+        
+        [runtime evaluateScript:@"db.close(); db = null;"];
     }
     
     [runtime shutdown];

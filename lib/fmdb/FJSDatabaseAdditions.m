@@ -8,6 +8,7 @@
 
 #import "FJSDatabase.h"
 #import "FJSDatabaseAdditions.h"
+#import "FJS.h"
 #import "TargetConditionals.h"
 
 #if FMDB_SQLITE_STANDALONE
@@ -240,6 +241,65 @@ return ret;
     sqlite3_finalize(pStmt);
     
     return validationSucceeded;
+}
+
+@end
+
+// JavaScript calls these when it uses executeQuery("…") and friends. The regular ones are variadic, and go looking for something to bind to
+// each ? in the query. We can't pass those along, so without these they'd find whatever happened to be on the stack.
+// Use executeQuery_withArgumentsInArray() when there's something to bind.
+@implementation FJSDatabase (FJSRuntimeAdditions)
+
+- (FJSResultSet *)executeQuery:(FJSValue *)sql inFJSRuntime:(FJSRuntime *)runtime {
+    return [self executeQuery:[sql toObject] withArgumentsInArray:@[]];
+}
+
+- (FJSResultSet *)executeQueryWithFormat:(FJSValue *)format inFJSRuntime:(FJSRuntime *)runtime {
+    return [self executeQuery:[[format toObject] stringByReplacingOccurrencesOfString:@"%%" withString:@"%"] withArgumentsInArray:@[]];
+}
+
+- (BOOL)executeUpdate:(FJSValue *)sql inFJSRuntime:(FJSRuntime *)runtime {
+    return [self executeUpdate:[sql toObject] withArgumentsInArray:@[]];
+}
+
+- (BOOL)executeUpdateWithFormat:(FJSValue *)format inFJSRuntime:(FJSRuntime *)runtime {
+    return [self executeUpdate:[[format toObject] stringByReplacingOccurrencesOfString:@"%%" withString:@"%"] withArgumentsInArray:@[]];
+}
+
+#define FJS_RETURN_RESULT_FOR_QUERY(type, sel)                                                      \
+FJSResultSet *resultSet = [self executeQuery:[query toObject] withArgumentsInArray:@[]];            \
+if (![resultSet next]) { return (type)0; }                                                          \
+type ret = [resultSet sel:0];                                                                       \
+[resultSet close];                                                                                  \
+[resultSet setParentDB:nil];                                                                        \
+return ret;
+
+- (NSString *)stringForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(NSString *, stringForColumnIndex);
+}
+
+- (int)intForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(int, intForColumnIndex);
+}
+
+- (long)longForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(long, longForColumnIndex);
+}
+
+- (BOOL)boolForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(BOOL, boolForColumnIndex);
+}
+
+- (double)doubleForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(double, doubleForColumnIndex);
+}
+
+- (NSData *)dataForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(NSData *, dataForColumnIndex);
+}
+
+- (NSDate *)dateForQuery:(FJSValue *)query inFJSRuntime:(FJSRuntime *)runtime {
+    FJS_RETURN_RESULT_FOR_QUERY(NSDate *, dateForColumnIndex);
 }
 
 @end

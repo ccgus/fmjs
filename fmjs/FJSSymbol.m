@@ -45,6 +45,7 @@
     sym->_instanceMethods = _instanceMethods;
     sym->_returnValue = _returnValue;
     sym->_bridgeStructTypes = _bridgeStructTypes;
+    sym->_typeIDFunctionName = _typeIDFunctionName;
     sym->_formatArgument = _formatArgument;
     sym->_isPrintfFormat = _isPrintfFormat;
     sym->_isClassMethod = _isClassMethod;
@@ -687,12 +688,12 @@ static BOOL FJSSelectorHasOwnershipPrefix(NSString *selectorName, NSString *pref
     }
     
     // alloc is deliberately left out: its +1 is held by the FJSValue wrapping it, and init returning self would otherwise be counted twice.
+    // create isn't here because it's only special for C functions. A method named createFoo returns an autoreleased object, and we'd over-release it.
     if ([_symbolType isEqualToString:@"method"]) {
         return (FJSSelectorHasOwnershipPrefix(_name, @"init") ||
                 FJSSelectorHasOwnershipPrefix(_name, @"new") ||
                 FJSSelectorHasOwnershipPrefix(_name, @"copy") ||
-                FJSSelectorHasOwnershipPrefix(_name, @"mutableCopy") ||
-                [_name hasPrefix:@"create"]);
+                FJSSelectorHasOwnershipPrefix(_name, @"mutableCopy"));
     }
     
     NSLog(@"Programming error: asking if returnsRetained on a symbol of type: %@", _symbolType);

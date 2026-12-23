@@ -650,6 +650,28 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
     if ([valueFromJSObject isInstance]) {
         // If we got here, it's probobably in the format foo.bar = 123; So let's rewrite it to setBar:?
         
+        id array = [[valueFromJSObject instance] isKindOfClass:[NSArray class]] ? [valueFromJSObject instance] : nil;
+        
+        if (array && [propertyName isEqualToString:@"length"]) {
+            // push(), pop(), splice(), and friends all do this when they're done.
+            long long length = [arg toLongLong];
+            long long count = [array count];
+            
+            if (length >= 0 && length < count && [array isKindOfClass:[NSMutableArray class]]) {
+                [array removeObjectsInRange:NSMakeRange(length, count - length)];
+            }
+            else if (length != count) {
+                FJSSetJSException([self contextRef], exception, [NSString stringWithFormat:@"Can't change the length of the array from %lld to %lld", count, length]);
+            }
+            return YES;
+        }
+        
+        if (array && FJSStringIsNumber(propertyName) && ![array isKindOfClass:[NSMutableArray class]]) {
+            // setValue:forKey: would try and set this on everything in the array.
+            FJSSetJSException([self contextRef], exception, @"Can't change an NSArray. Try using an NSMutableArray.");
+            return YES;
+        }
+        
         @try {
             
             if ([[valueFromJSObject instance] respondsToSelector:@selector(setFJSValue:forKeyedSubscript:inRuntime:)]) {
@@ -844,8 +866,7 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
         }
         
         // Fuck it, you're getting a string.
-        NSString *description = [o description];
-        JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)(description ? description : @""));
+        JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)FJSDescriptionOfObject(o));
         JSValueRef value = JSValueMakeString([self contextRef], string);
         JSStringRelease(string);
         return value;
@@ -939,6 +960,23 @@ JSValueRef FJS_getProperty(JSContextRef ctx, JSObjectRef object, JSStringRef pro
 
 static bool FJS_deleteProperty(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef* exception) {
     FJSTrace(@"%s:%d", __FUNCTION__, __LINE__);
+    
+    FJSValue *value = (__bridge FJSValue *)JSObjectGetPrivate(object);
+    if ([value isKindOfClass:[FJSValue class]] && [value isInstance] && [[value instance] isKindOfClass:[NSMutableDictionary class]]) {
+        
+        NSString *name = (NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, propertyName));
+        
+        @try {
+            if ([[value instance] objectForKey:name]) {
+                [[value instance] removeObjectForKey:name];
+                return YES;
+            }
+        }
+        @catch (NSException *e) {
+            FJSSetJSExceptionFromNSException(ctx, exception, e);
+            return YES;
+        }
+    }
     
     return NO;
 }

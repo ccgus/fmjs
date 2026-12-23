@@ -57,6 +57,51 @@ BOOL FJSStringIsNumber(NSString *ns) {
     return isNumber;
 }
 
+// An NSException's description is its reason, and a script can put anything it wants in there. JSC will take the app down if it's given something that's not a string.
+NSString *FJSDescriptionOfObject(id object) {
+    
+    id description = [object description];
+    if (!description) {
+        return @"";
+    }
+    
+    return [description isKindOfClass:[NSString class]] ? description : [NSString stringWithFormat:@"%@", description];
+}
+
+// char *, const char *, and things like uuid_t ([16C]). They're all pointers when they're used as an argument, but they aren't encoded with a ^.
+BOOL FJSTypeIsCharPointerOrArray(NSString *runtimeType) {
+    
+    NSString *type = [runtimeType stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"rnNoORV"]];
+    return [type hasPrefix:@"*"] || [type hasPrefix:@"["];
+}
+
+// How big is one of these in memory? Returns zero if we don't know, or if nobody does ({CGPath=}).
+size_t FJSSizeOfType(NSString *runtimeType) {
+    
+    if (![runtimeType length] || [runtimeType hasPrefix:@"v"]) {
+        return 0;
+    }
+    
+    if ([runtimeType hasPrefix:@"{"]) {
+        
+        NSString *name = [runtimeType rangeOfString:@"="].location != NSNotFound ? FJSStructNameFromRuntimeType(runtimeType) : nil;
+        FJSSymbol *structSymbol = name ? [FJSSymbol symbolForName:name] : nil;
+        if ([[structSymbol symbolType] isEqualToString:@"struct"] && [structSymbol structSize]) {
+            return [structSymbol structSize];
+        }
+    }
+    
+    NSUInteger size = 0;
+    @try {
+        NSGetSizeAndAlignment([runtimeType UTF8String], &size, NULL);
+    }
+    @catch (NSException *e) {
+        size = 0;
+    }
+    
+    return size;
+}
+
 NSString *FJSStructNameFromRuntimeType(NSString *runtimeType) {
     
     if (![runtimeType hasPrefix:@"{"]) {

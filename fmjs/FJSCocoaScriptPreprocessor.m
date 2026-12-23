@@ -33,6 +33,7 @@
         
         if ([scanner scanString:tok intoString:nil]) {
             if ([scanner scanString:tok intoString:nil]) {
+                [ret appendString:@"\"\""]; // An empty string is still a string.
                 continue;
             }
             else if ([scanner scanUpToString:tok intoString:&quot] && [scanner scanString:tok intoString: nil]) {

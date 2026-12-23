@@ -56,6 +56,10 @@
 
 
 
+static size_t FJSRoundUpToAlignment(size_t offset, size_t alignment) {
+    return alignment ? ((offset + alignment - 1) / alignment) * alignment : offset;
+}
+
 - (void)parseStruct {
     
     if (!_structSymbols) {
@@ -128,21 +132,20 @@
                     }
                     
                     
-                    size_t size = 0;
-                    for (FJSStructSymbol *subStructSym in [subStructSymbol structFields]) {
-                        size += [subStructSym size];
-                    }
+                    size_t size = [subStructSymbol structSize];
                     
                     FMAssert(size);
                     
                     [sym setSize:size];
+                    [sym setAlignment:[subStructSymbol structAlignment]];
                     [symbols addObject:sym];
                 }
                 else {
                     
-                    size_t symbolSize;
-                    if (FJSGetSizeOfTypeEncoding(&symbolSize, [sym type])) {
+                    size_t symbolSize, symbolAlignment;
+                    if (FJSGetSizeOfTypeEncoding(&symbolSize, [sym type]) && FJSGetAlignmentOfTypeEncoding(&symbolAlignment, [sym type])) {
                         [sym setSize:symbolSize];
+                        [sym setAlignment:symbolAlignment];
                         [symbols addObject:sym];
                     }
                     else {
@@ -153,6 +156,15 @@
             }
             
         }
+        
+        // Fields start on a multiple of their alignment, same as the compiler does it.
+        size_t offset = 0;
+        for (FJSStructSymbol *ss in symbols) {
+            offset = FJSRoundUpToAlignment(offset, [ss alignment]);
+            [ss setOffset:offset];
+            offset += [ss size];
+        }
+        
         _structSymbols = [symbols copy];
     }
     
@@ -193,11 +205,21 @@
     
     [self parseStruct];
     
-    size_t size = 0;
+    FJSStructSymbol *last = [_structSymbols lastObject];
+    
+    // The end is padded as well, so that arrays of the struct line up.
+    return FJSRoundUpToAlignment([last offset] + [last size], [self structAlignment]);
+}
+
+- (size_t)structAlignment {
+    
+    [self parseStruct];
+    
+    size_t alignment = 0;
     for (FJSStructSymbol *ss in _structSymbols) {
-        size += [ss size];
+        alignment = MAX(alignment, [ss alignment]);
     }
-    return size;
+    return alignment;
 }
 
 - (void)addArgument:(FJSSymbol*)sym {
@@ -364,6 +386,19 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
     assert([[self symbolType] isEqualToString:@"class"]);
     
     NSArray *methodLookupOrder = @[inFJSRuntimeNA, inFJSRuntimeA, methodName, methodNameWithArgAdded];
+    
+    // Figure out which of these the class really implements before looking at symbols we already know about. Otherwise a
+    // cached (or a superclass's) foo: would be picked for foo() even when there's a foo, depending on what was called first.
+    Class c = NSClassFromString([self name]);
+    for (NSString *methodLookup in methodLookupOrder) {
+        SEL lookupSelector = NSSelectorFromString(methodLookup);
+        if (isClassMethod ? class_getClassMethod(c, lookupSelector) : class_getInstanceMethod(c, lookupSelector)) {
+            methodLookupOrder = @[methodLookup];
+            methodName = methodLookup;
+            break;
+        }
+    }
+    
     for (FJSSymbol *sym in isClassMethod ? _classMethods : _instanceMethods) {
         for (NSString *methodLookup in methodLookupOrder) {
             if ([[sym name] isEqualToString:methodLookup]) {
@@ -391,7 +426,6 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
     
     
     // OK, it wasn't part of the bridge xml file. Let's look it up in the runtime.
-    Class c = NSClassFromString([self name]);
     assert(c); // We have to exist, right?
     
     SEL selector = nil;

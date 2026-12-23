@@ -9,6 +9,7 @@
 #import "FJSSimpleTests.h"
 #import "FJSFFI.h"
 #import "FJSSymbol.h"
+#import "FJSUtil.h"
 #import "FJSPrivate.h"
 #import <fmjs/FJS.h>
 #import <dlfcn.h>
@@ -63,6 +64,10 @@ NSArray * FJSReturnArrayOfDictionaries(void);
     }
     
     return self;
+}
+
+- (oneway void)onewayVoidMethod {
+    FJSSimpleTestsMethodCalled++;
 }
 
 - (instancetype)newCopyWithPassedInt:(int)i {
@@ -342,6 +347,40 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
 
 
 
+// A made up object used for checking what happens when values come back from (or go to) Objective-C in less common ways.
+@interface FJSBridgeEdgeCases : NSObject
+@property (copy) void (^testBlock)(void);
+@property (assign) SEL testSelector;
+@end
+
+@implementation FJSBridgeEdgeCases
+
+- (Class)nilClass {
+    return Nil;
+}
+
+- (BOOL)selectorIsNull:(SEL)selector {
+    return selector == NULL;
+}
+
+- (int)intPlusOne:(int)i {
+    return i + 1;
+}
+
+- (double)doublePlusOne:(double)d {
+    return d + 1;
+}
+
+- (NSString*)overloaded {
+    return @"no arguments";
+}
+
+- (NSString*)overloaded:(id)a {
+    return @"one argument";
+}
+
+@end
+
 @implementation FJSSimpleTests
 
 
@@ -418,6 +457,18 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     
     
     
+}
+
+- (void)testOnewayVoidMethod {
+    
+    FJSRuntime *runtime = [[FJSRuntime alloc] init];
+    
+    // "oneway void" is encoded as "Vv", and not "v". This used to crash in -[NSInvocation getReturnValue:].
+    FJSSimpleTestsMethodCalled = 0;
+    XCTAssert([[runtime evaluateScript:@"FJSTestClass.new().onewayVoidMethod() === undefined;"] toBOOL]);
+    XCTAssert(FJSSimpleTestsMethodCalled == 1);
+    
+    [runtime shutdown];
 }
 
 - (void)testCollapsedSelectorNames {
@@ -2600,6 +2651,359 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
                              "XCTAssert(page === 'blah'); filePath = null; fileBaseName = null;"];
     
     XCTAssert(passedAssertion);
+    
+    [runtime shutdown];
+}
+
+- (FJSRuntime*)runtimeFailingOnExceptions {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        XCTFail(@"Unexpected exception: %@", exception);
+    }];
+    
+    return runtime;
+}
+
+- (NSString*)writeModules:(NSDictionary<NSString*, NSString*>*)files {
+    
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[[NSUUID UUID] UUIDString]];
+    
+    for (NSString *name in files) {
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        [[NSFileManager defaultManager] createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+        XCTAssert([files[name] writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    }
+    
+    [self addTeardownBlock:^{
+        [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+    }];
+    
+    return dir;
+}
+
+- (void)testBlockReturningNil {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"returnNilId"]     = ^id(void) { return nil; };
+    runtime[@"returnNilString"] = ^NSString*(void) { return nil; };
+    
+    XCTAssert([[runtime evaluateScript:@"returnNilId() === null"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"returnNilString() === null"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testBlockReturningTypedObjectIsntOverReleased {
+    
+    // Block signatures have the class name in them (@"FJSTestClass"), and not just @.
+    FJSTestClass *tc = [FJSTestClass new];
+    CFTypeRef ref = CFBridgingRetain(tc);
+    CFIndex startCount = CFGetRetainCount(ref);
+    
+    @autoreleasepool {
+        FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+        runtime[@"giveMeTheThing"] = ^FJSTestClass*(void) { return (__bridge FJSTestClass*)ref; };
+        [runtime evaluateScript:@"giveMeTheThing(); null;"];
+        [runtime evaluateScript:@"giveMeTheThing(); null;"];
+        XCTAssert([[runtime evaluateScript:@"var t = giveMeTheThing(); var same = t.passMyself_(t); t = null; same;"] toBOOL]);
+        [runtime shutdown];
+    }
+    
+    XCTAssertEqual(CFGetRetainCount(ref), startCount);
+    CFRelease(ref);
+}
+
+- (void)testMethodReturningBlock {
+    
+    __block int callCount = 0;
+    FJSBridgeEdgeCases *edge = [FJSBridgeEdgeCases new];
+    
+    FJSSimpleTestsDeallocHappend = 0;
+    @autoreleasepool {
+        FJSTestClass *captured = [FJSTestClass new];
+        [edge setTestBlock:^{ callCount += [captured passedInt] + 1; }];
+    }
+    
+    @autoreleasepool {
+        FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+        runtime[@"edge"] = edge;
+        [runtime evaluateScript:@"var b = edge.testBlock(); b(); b(); b = null;"];
+        [runtime shutdown];
+    }
+    
+    XCTAssertEqual(callCount, 2);
+    XCTAssertEqual(FJSSimpleTestsDeallocHappend, 0, @"The block was released out from under its owner");
+    
+    [edge setTestBlock:nil];
+}
+
+- (void)testArrayOutOfBounds {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"a"]     = @[@(1), @(2)];
+    runtime[@"empty"] = @[];
+    
+    XCTAssert([[runtime evaluateScript:@"a[2] === undefined"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"empty[0] === undefined"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"var i = 0; while (a[i] !== undefined) { i++; } i == 2;"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"NSOrderedSet.orderedSetWithObject_('x')[1] === undefined"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testCharNumbersArentBooleans {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"a"] = @[[NSNumber numberWithChar:65], @(YES), @(NO)];
+    
+    XCTAssert([[runtime evaluateScript:@"a[0] === 65"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"a[1] === true"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"a[2] === false"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testPassingNSNumberAsPrimitive {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssertEqual([[runtime evaluateScript:@"edge.intPlusOne_(NSNumber.numberWithInt_(41))"] toInt], 42);
+    XCTAssertEqual([[runtime evaluateScript:@"edge.doublePlusOne_(NSNumber.numberWithDouble_(1.5))"] toDouble], 2.5);
+    XCTAssert([[runtime evaluateScript:@"FJSMethodPleasePassSignedIntNumber3(NSNumber.numberWithInt_(3))"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"FJSMethodPleasePassFloat123(NSNumber.numberWithInt_(123))"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"FJSMethodPleasePassNegativeBOOL(NSNumber.numberWithBool_(false))"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"FJSMethodPleasePassSignedIntNumber3(FJSTestReturnPassedObject(3))"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"FJSMethodPleasePassNSNumber3(NSNumber.numberWithInt_(3))"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testOverloadedMethodLookupDoesntDependOnCallOrder {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"edge.overloaded_(1)"] toObject], @"one argument");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"edge.overloaded()"] toObject], @"no arguments");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"edge.overloaded_(1)"] toObject], @"one argument");
+    
+    [runtime shutdown];
+}
+
+- (void)testNilClassReturnValue {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssert([[runtime evaluateScript:@"edge.nilClass() === null"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testClassesInArrays {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    // JS array to native
+    XCTAssertEqualObjects([[runtime evaluateScript:@"NSArray.arrayWithArray_([NSString])"] toObject], @[[NSString class]]);
+    
+    // Native array to JS
+    runtime[@"classes"] = @[[NSString class]];
+    XCTAssert([[runtime evaluateScript:@"FJSMethodPleasePassNSStringClass(classes[0])"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testBlockInJSArray {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    __block int callCount = 0;
+    runtime[@"block"] = ^{ callCount++; };
+    
+    NSArray *a = [[runtime evaluateScript:@"NSArray.arrayWithArray_([block])"] toObject];
+    XCTAssert(FJSInstanceIsBlock([a firstObject]), @"Got %@", [a firstObject]);
+    a = nil;
+    
+    [runtime shutdown];
+}
+
+- (void)testSelectorArgumentsAndReturnValues {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    XCTAssert([[runtime evaluateScript:@"edge.selectorIsNull_(null)"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"edge.testSelector() === null"] toBOOL]);
+    XCTAssert([[runtime evaluateScript:@"edge.setTestSelector_('foo:bar:'); edge.testSelector() === 'foo:bar:'"] toBOOL]);
+    
+    [runtime shutdown];
+}
+
+- (void)testCFunctionToString {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"'' + FJSTestReturnPassedObject"] toObject], @"FJSTestReturnPassedObject");
+    
+    [runtime shutdown];
+}
+
+- (void)testSetEmptyPropertyName {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    runtime[@"edge"] = [FJSBridgeEdgeCases new];
+    
+    // It doesn't matter what this does, as long as we don't throw an Objective-C exception through JavaScriptCore.
+    FJSValue *v = [runtime evaluateScript:@"try { edge[''] = 1; } catch (e) { } 'still here';"];
+    XCTAssertEqualObjects([v toObject], @"still here");
+    
+    [runtime shutdown];
+}
+
+- (void)testExceptionWithUnprintableProperty {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    __block NSException *caught = nil;
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        caught = exception;
+    }];
+    
+    [runtime evaluateScript:@"throw { good: 'yes', bad: Symbol('no'), worse: Object.create(null) };"];
+    
+    XCTAssert(caught);
+    XCTAssertEqualObjects([[caught userInfo] objectForKey:@"good"], @"yes");
+    
+    [runtime shutdown];
+}
+
+- (void)testHasFunctionNamed {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    [runtime evaluateScript:@"function realFunction() { }; var notAFunction = { a: 1 };"];
+    
+    XCTAssert([runtime hasFunctionNamed:@"realFunction"]);
+    XCTAssert([runtime hasFunctionNamed:@"print"]);
+    XCTAssertFalse([runtime hasFunctionNamed:@"notAFunction"]);
+    XCTAssertFalse([runtime hasFunctionNamed:@"doesntExist"]);
+    
+    [runtime shutdown];
+}
+
+- (void)testSyncOnBackgroundWaits {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    FJSValue *v = [runtime evaluateScript:@"var finished = false; DispatchQueue.syncOnBackground(function () { NSThread.sleepForTimeInterval_(.05); finished = true; }); finished;"];
+    XCTAssert([v toBOOL]);
+    
+    [NSThread sleepForTimeInterval:.2]; // So a failure here doesn't turn into a crash while shutting down.
+    
+    [runtime shutdown];
+}
+
+- (void)testRequirePackageMain {
+    
+    NSString *dir = [self writeModules:@{
+        @"plain/package.json":  @"{\"main\": \"main.js\"}",
+        @"plain/main.js":       @"module.exports = 'plain';",
+        @"dotted/package.json": @"{\"main\": \"./lib/main.js\"}",
+        @"dotted/lib/main.js":  @"module.exports = 'dotted';",
+        @"self/package.json":   @"{\"main\": \"./\"}",
+        @"self/index.js":       @"module.exports = 'self';",
+    }];
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"dir"] = dir;
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/plain')"] toObject], @"plain");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/dotted')"] toObject], @"dotted");
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/self')"] toObject], @"self");
+    
+    [runtime shutdown];
+}
+
+- (void)testModuleExceptionLineNumber {
+    
+    NSString *dir = [self writeModules:@{ @"bad.js": @"var a = 1;\nvar b = 2;\nthisDoesntExist();" }];
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    runtime[@"dir"] = dir;
+    
+    __block NSString *line = nil;
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        line = [[exception userInfo] objectForKey:@"line"];
+    }];
+    
+    [runtime evaluateScript:@"require(dir + '/bad'); null;"];
+    XCTAssertEqualObjects(line, @"3");
+    
+    [runtime shutdown];
+}
+
+- (void)testModuleIsOnlyLoadedOnce {
+    
+    // The same file, required with an absolute path and with two different relative ones.
+    NSString *dir = [self writeModules:@{
+        @"shared.js":  @"loadCount++;",
+        @"one.js":     @"require('./shared');",
+        @"sub/two.js": @"require('../shared');",
+    }];
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"dir"] = dir;
+    
+    FJSValue *v = [runtime evaluateScript:@"var loadCount = 0; require(dir + '/shared'); require(dir + '/one'); require(dir + '/sub/two'); loadCount;"];
+    XCTAssertEqual([v toInt], 1);
+    
+    [runtime shutdown];
+}
+
+- (void)testCircularRequire {
+    
+    // Same thing node does: b gets whatever a has exported so far.
+    NSString *dir = [self writeModules:@{
+        @"a.js": @"exports.early = 'early'; var b = require('./b'); exports.fromB = b.sawEarly; exports.late = 'late';",
+        @"b.js": @"var a = require('./a'); exports.sawEarly = a.early; exports.sawLate = a.late; exports.getLate = function() { return a.late; };",
+    }];
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"dir"] = dir;
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/a').fromB"] toObject], @"early");
+    XCTAssert([[runtime evaluateScript:@"require(dir + '/b').sawLate === undefined"] toBOOL]);
+    XCTAssertEqualObjects([[runtime evaluateScript:@"require(dir + '/b').getLate()"] toObject], @"late");
+    
+    [runtime shutdown];
+}
+
+- (void)testCachedModuleSurvivesGarbageCollection {
+    
+    NSString *dir = [self writeModules:@{ @"counter.js": @"var count = 0; exports.next = function() { return ++count; };" }];
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    runtime[@"dir"] = dir;
+    
+    for (int i = 1; i <= 20; i++) {
+        // Nothing in JS holds onto the module between calls, only our cache does.
+        FJSValue *v = [runtime evaluateScript:@"require(dir + '/counter').next()"];
+        XCTAssertEqual([v toInt], i);
+        [runtime garbageCollect];
+        [runtime evaluateScript:@"for (var i = 0; i < 20000; i++) { ({ x: i, y: [i] }); }"];
+    }
     
     [runtime shutdown];
 }

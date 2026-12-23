@@ -20,6 +20,8 @@ JSValueRef FJSNativeObjectToJSValueOfType(id o, JSContextRef context, JSType typ
 
 NSString *FJSNameForJSType(JSType type);
 
+BOOL FJSGetAlignmentOfTypeEncoding(size_t * alignmentPtr, char encoding);
+BOOL FJSTypeEncodingIsNumeric(char encoding);
 BOOL FJSInstanceIsBlock(id possibleBlock);
 void *FJSCallAddressForBlock(id block);
 const char *FJSTypeEncodingForBlock(id theBlock);

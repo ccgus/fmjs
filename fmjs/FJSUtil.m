@@ -192,6 +192,14 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
                 if ([value isInstance]) {
                     return [value toObject];
                 }
+                
+                if ([value isClass]) {
+                    return [value rtClass];
+                }
+                
+                if ([value isBlock]) {
+                    return [value instance];
+                }
             }
             
             
@@ -357,8 +365,13 @@ JSValueRef FJSNativeObjectToJSValue(id o, JSContextRef context) {
     
     else if ([o isKindOfClass:[NSNumber class]]) {
         
-        // a BOOL is a char on macOS as well.
-        if (FJSCharEquals([o objCType], @encode(BOOL)) || FJSCharEquals([o objCType], @encode(char))) {
+        // The objCType of @(YES) is a char, so it can't be used to tell a boolean from a number that was made from a char.
+        BOOL isBoolean = CFGetTypeID((__bridge CFTypeRef)o) == CFBooleanGetTypeID();
+#if !OBJC_BOOL_IS_BOOL
+        // BOOL is a char on Intel, and key value coding boxes BOOL properties that way.
+        isBoolean = isBoolean || (FJSCharEquals([o objCType], @encode(BOOL)) && ([o charValue] == 0 || [o charValue] == 1));
+#endif
+        if (isBoolean) {
             return JSValueMakeBoolean(context, [o boolValue]);
         }
         else {
@@ -398,8 +411,6 @@ typedef struct { char a; float b; } struct_C_FLT;
 typedef struct { char a; double b; } struct_C_DBL;
 typedef struct { char a; BOOL b; } struct_C_BOOL;
 
-// FIXME: Can we come up with a test that does alignment checks for us?"
-BOOL FJSGetAlignmentOfTypeEncoding(size_t * alignmentPtr, char encoding);
 BOOL FJSGetAlignmentOfTypeEncoding(size_t * alignmentPtr, char encoding) {
     BOOL success = YES;
     size_t alignment = 0;
@@ -459,6 +470,26 @@ BOOL FJSGetSizeOfTypeEncoding(size_t *sizePtr, char encoding) {
         *sizePtr = size;
     }
     return success;
+}
+
+BOOL FJSTypeEncodingIsNumeric(char encoding) {
+    switch (encoding) {
+        case _C_BOOL:
+        case _C_CHR:
+        case _C_UCHR:
+        case _C_SHT:
+        case _C_USHT:
+        case _C_INT:
+        case _C_UINT:
+        case _C_LNG:
+        case _C_ULNG:
+        case _C_LNG_LNG:
+        case _C_ULNG_LNG:
+        case _C_FLT:
+        case _C_DBL:
+            return YES;
+    }
+    return NO;
 }
 
 ffi_type * FJSFFITypeForTypeEncoding(char encoding);

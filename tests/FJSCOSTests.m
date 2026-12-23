@@ -30,4 +30,14 @@
     XCTAssert([r isEqualToString:@"jstalk.include_( 'acornsetup.jstalk');"]);
 }
 
+- (void)testMultilineStrings {
+    
+    NSString *r = [FJSCocoaScriptPreprocessor preprocessCode:@"var a = \"\"\"x\ny\"\"\";"];
+    XCTAssertEqualObjects(r, @"var a = \"x\\ny\";");
+    
+    // An empty one is still a string.
+    r = [FJSCocoaScriptPreprocessor preprocessCode:@"var a = \"\"\"\"\"\";"];
+    XCTAssertEqualObjects(r, @"var a = \"\";");
+}
+
 @end

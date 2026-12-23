@@ -50,7 +50,23 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         return coercedArgument;
     }
     
+    // A wrapped NSNumber headed for a primitive has to be unboxed, otherwise the callee gets the bits of the NSNumber's pointer.
+    if ([self canUnboxArgument:argument forSymbol:argSymbol]) {
+        FJSValue *coercedArgument = [FJSValue valueWithNumber:[argument instance] unboxedAsSymbol:argSymbol inRuntime:_runtime];
+        [coercedArguments addObject:coercedArgument];
+        return coercedArgument;
+    }
+    
     return argument;
+}
+
+- (BOOL)canUnboxArgument:(FJSValue *)argument forSymbol:(FJSSymbol *)argSymbol {
+    
+    if ([[argSymbol runtimeType] length] != 1 || [argument isJSNative] || ![argument isInstance]) {
+        return NO;
+    }
+    
+    return FJSTypeEncodingIsNumeric([[argSymbol runtimeType] characterAtIndex:0]) && [[argument instance] isKindOfClass:[NSNumber class]];
 }
 
 - (nullable FJSValue*)objcInvoke {
@@ -140,19 +156,18 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         
         const char *returnType = [methodSignature methodReturnType];
         
-        if (FJSCharEquals(returnType, @encode(void))) {
+        // Check the length and not just for @encode(void), since "oneway void" methods (such as -[NSPasteboard releaseGlobally]) are encoded as "Vv".
+        if ([methodSignature methodReturnLength] == 0) {
             returnFValue = [FJSValue valueWithUndefinedInRuntime:_runtime];
         }
         else if (FJSCharEquals(returnType, @encode(Class))) {
             Class c = nil;
             [invocation getReturnValue:&c];
             
-            FMAssert(c && c == [c class]);
-            
-            returnFValue = [FJSValue valueWithClass:c inRuntime:_runtime];
+            returnFValue = c ? [FJSValue valueWithClass:c inRuntime:_runtime] : [FJSValue valueWithNullInRuntime:_runtime];
         }
         // id
-        else if (FJSCharEquals(returnType, @encode(id)) ||
+        else if (returnType[0] == _C_ID || // Check the prefix, because blocks are encoded as "@?".
                  [FJSSymbol symbolForCFType:[NSString stringWithUTF8String:returnType]])
         {
             
@@ -171,7 +186,7 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
             // An init/new/copy method returning an ObjC object hands us a +1 nobody in JS can release, so consume it here.
             // A CF type returned from a new…/create… method is different: by convention (matching C Create functions), the
             // script owns that +1 and releases it with CGImageRelease & co. Our own retain above stays balanced by dealloc.
-            BOOL returnsObjCObject = FJSCharEquals(returnType, @encode(id));
+            BOOL returnsObjCObject = returnType[0] == _C_ID;
             if (cfobject && returnsObjCObject && !object_isClass((__bridge id)cfobject) && [functionSymbol returnsRetained]) {
                 // FJSTrace(@"objcInvoke Releasing %@", cfobject);
                 // We're already +2 on the object now. Time to bring it back down with CFRelease
@@ -235,6 +250,9 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         }
         else if ([v isClass] && ([[argSym runtimeType] isEqualToString:@"#"] || FJSRuntimeTypeIsObject([argSym runtimeType]))) {
             // A Class value's symbol is the class symbol from bridgesupport, which has no runtime type. Classes are objects too, so let them through for @ as well.
+        }
+        else if ([self canUnboxArgument:v forSymbol:argSym]) {
+            // We'll turn this into the right kind of number when the arguments are built.
         }
         else if (jsSymbol) {
             
@@ -453,7 +471,7 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
         @try {
             ffi_call(&cif, (void(*)(void))callAddress, returnStorage, ffiValues);
             
-            [returnValue retainReturnValue];
+            returnValue = [returnValue valueByRetainingReturnedObject];
         }
         @catch (NSException *e) {
             [_runtime reportNSException:e];

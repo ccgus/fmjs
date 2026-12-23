@@ -11,6 +11,25 @@
 APPKIT_EXTERN const CGRect FJSRuntimeTestCGRect;
 
 
+// The compiler puts padding after i and f. These are described in FJSTests.bridgesupport.
+typedef struct {
+    int i;
+    double d;
+    float f;
+} FJSPaddedStruct;
+
+typedef struct {
+    char c;
+    FJSPaddedStruct inner;
+} FJSNestedPaddedStruct;
+
+typedef struct {
+    bool b;
+    long long q;
+    short s;
+    char c;
+} FJSMixedStruct;
+
 @interface FJSStructTests : XCTestCase
 
 @end
@@ -653,7 +672,103 @@ APPKIT_EXTERN const CGRect FJSRuntimeTestCGRect;
     [rt shutdown];
 }
 
+- (void)testStructFieldPadding {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    [rt evaluateScript:@"var p = FJSMakePaddedStruct(7, 1.5, 2.5);"];
+    
+    XCTAssertEqual([[rt evaluateScript:@"p.i"] toInt], 7);
+    XCTAssertEqual([[rt evaluateScript:@"p.d"] toDouble], 1.5);
+    XCTAssertEqual([[rt evaluateScript:@"p.f"] toDouble], 2.5);
+    
+    // Set through JS, and make sure C sees the right thing.
+    XCTAssertEqual([[rt evaluateScript:@"p.i = 10; p.d = 20.5; p.f = 30.25; FJSSumPaddedStruct(p);"] toDouble], 60.75);
+    
+    FJSSymbol *nested = [FJSSymbol symbolForName:@"FJSNestedPaddedStruct"];
+    XCTAssertEqual([nested structSize], sizeof(FJSNestedPaddedStruct));
+    
+    [rt shutdown];
+}
+
+- (void)testSetIntegerStructFields {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    FJSValue *v = [rt evaluateScript:@"var s = FJSMakeMixedStruct(); [s.b, s.q, s.s, s.c].join();"];
+    XCTAssertEqualObjects([v toObject], @"true,5000000000,-300,7");
+    
+    v = [rt evaluateScript:@"s.b = false; s.q = -6000000000; s.s = 301; s.c = -8; [s.b, s.q, s.s, s.c].join();"];
+    XCTAssertEqualObjects([v toObject], @"false,-6000000000,301,-8");
+    
+    [rt shutdown];
+}
+
+- (void)testSetNestedStruct {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    __block int exceptionCount = 0;
+    [rt setExceptionHandler:^(FJSRuntime * _Nonnull runtime, NSException * _Nonnull exception) {
+        exceptionCount++;
+    }];
+    
+    FJSValue *v = [rt evaluateScript:@"var r = CGRectMake(1, 2, 3, 4); r.size = CGSizeMake(30, 40); '' + r"];
+    XCTAssertEqualObjects([v toObject], NSStringFromRect(NSMakeRect(1, 2, 30, 40)));
+    XCTAssertEqual(exceptionCount, 0);
+    
+    // A CGRect doesn't fit in a CGSize. This used to write past the end of r's memory.
+    v = [rt evaluateScript:@"r.size = CGRectMake(5, 6, 7, 8); '' + r"];
+    XCTAssertEqualObjects([v toObject], NSStringFromRect(NSMakeRect(1, 2, 30, 40)));
+    XCTAssertEqual(exceptionCount, 1);
+    
+    [rt shutdown];
+}
+
+- (void)testNestedStructOutlivesItsParent {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    // The origin points into the memory of a rect which nothing else holds on to.
+    @autoreleasepool {
+        [rt evaluateScript:@"var origins = []; for (var i = 0; i < 200; i++) { origins.push(CGRectMake(i, 2, 3, 4).origin); } null;"];
+    }
+    
+    [rt garbageCollect];
+    
+    @autoreleasepool {
+        [rt evaluateScript:@"for (var i = 0; i < 200; i++) { CGRectMake(-1, -1, -1, -1); } null;"];
+    }
+    
+    FJSValue *v = [rt evaluateScript:@"origins.every(function(o, i) { return o.x === i && o.y === 2; })"];
+    XCTAssert([v toBOOL]);
+    
+    [rt shutdown];
+}
+
+- (void)testSetUnknownStructField {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    FJSValue *v = [rt evaluateScript:@"var r = CGRectMake(1, 2, 3, 4); r.nope = 12; '' + r"];
+    XCTAssertEqualObjects([v toObject], NSStringFromRect(NSMakeRect(1, 2, 3, 4)));
+    
+    [rt shutdown];
+}
+
 @end
+
+FJSPaddedStruct FJSMakePaddedStruct(int i, double d, float f) {
+    return (FJSPaddedStruct){i, d, f};
+}
+
+FJSMixedStruct FJSMakeMixedStruct(void) {
+    return (FJSMixedStruct){true, 5000000000, -300, 7};
+}
+
+double FJSSumPaddedStruct(FJSPaddedStruct s) {
+    return s.i + s.d + s.f;
+}
 
 BOOL FJSTestCGRect(CGRect r) {
     debug(@"r: %@", NSStringFromRect(r));

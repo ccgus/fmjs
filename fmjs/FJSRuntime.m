@@ -34,6 +34,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
 @property (assign) JSClassRef globalClass;
 @property (strong) NSMutableSet<NSString*> *runtimeObjectNames;
 @property (strong) NSMutableDictionary *cachedModules;
+@property (strong) NSMutableDictionary *loadingModules; // The "module" objects for things in the middle of being required.
 @property (strong) NSMutableArray *moduleSearchPaths;
 @property (strong) NSMutableArray<NSURL*> *currentlyLoadingModuleURL;
 @property (strong) FJSRunLoopThread *runloopThread;
@@ -106,6 +107,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
         
         _runtimeObjectNames = [NSMutableSet set];
         _cachedModules = [NSMutableDictionary dictionary];
+        _loadingModules = [NSMutableDictionary dictionary];
         _currentlyLoadingModuleURL = [NSMutableArray array];
         [self setupJS];
     }
@@ -198,6 +200,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
             [self removeRuntimeValueWithName:name];
         }
         
+        [[_cachedModules allValues] makeObjectsPerformSelector:@selector(unprotect)];
         [_cachedModules removeAllObjects];
         
 #ifdef FJSMapValuesForEquality
@@ -293,7 +296,11 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
             NSString *name = (NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, jsName));
             
             JSValueRef jsValueRef = JSObjectGetProperty(_jsContext, jsObject, jsName, NULL);
-            JSStringRef valueJS = JSValueToStringCopy(_jsContext, jsValueRef, NULL);
+            JSStringRef valueJS = jsValueRef ? JSValueToStringCopy(_jsContext, jsValueRef, NULL) : NULL;
+            if (!valueJS) { // Not everything can be turned into a string. Symbols, for instance.
+                continue;
+            }
+            
             NSString *value = (NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, valueJS));
             JSStringRelease(valueJS);
             
@@ -365,7 +372,8 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
         JSStringRef jsFunctionName = JSStringCreateWithUTF8CString([name UTF8String]);
         JSValueRef jsFunctionValue = JSObjectGetProperty(self->_jsContext, JSContextGetGlobalObject(self->_jsContext), jsFunctionName, &exception);
         JSStringRelease(jsFunctionName);
-        hasFunc = jsFunctionValue && (JSValueGetType(self->_jsContext, jsFunctionValue) == kJSTypeObject);
+        JSObjectRef jsFunction = (jsFunctionValue && JSValueIsObject(self->_jsContext, jsFunctionValue)) ? JSValueToObject(self->_jsContext, jsFunctionValue, NULL) : NULL;
+        hasFunc = jsFunction && JSObjectIsFunction(self->_jsContext, jsFunction);
     }];
     
     return hasFunc;
@@ -770,13 +778,24 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
 #define NODE_STYLE_WRAPPER 1
 #ifdef NODE_STYLE_WRAPPER
             
-            NSString *moduleWrapper = @"(function(__filename, __dirname) {\nvar module = { exports : {} }; var exports = module.exports;\n%@;\nreturn module.exports;})";
+            // The script starts on the first line, so that line numbers in exceptions match up with the file.
+            NSString *moduleWrapper = @"(function(module, exports, __filename, __dirname) { %@;\nreturn module.exports;})";
             
             moduleWrapper = [NSString stringWithFormat:moduleWrapper, script];
             
-            FJSValue *moduleValueFunction  = [self evaluateNoQueue:moduleWrapper withSourceURL:scriptURL];
+            // The module object is made out here so that require: can get at its exports before the script has finished.
+            // These are only referenced from Objective-C while the script runs, so they need to be protected from the garbage collector.
+            FJSValue *moduleObject = [[self evaluateNoQueue:@"({ exports : {} })" withSourceURL:nil] protect];
+            FJSValue *moduleValueFunction  = [[self evaluateNoQueue:moduleWrapper withSourceURL:scriptURL] protect];
             
-            FJSValue *moduleValue = [moduleValueFunction callWithArguments:@[[scriptURL path], [[scriptURL URLByDeletingLastPathComponent] path]]];
+            [_loadingModules setObject:moduleObject forKey:scriptURL];
+            
+            FJSValue *moduleValue = [moduleValueFunction callWithArguments:@[moduleObject, moduleObject[@"exports"], [scriptURL path], [[scriptURL URLByDeletingLastPathComponent] path]]];
+            
+            [_loadingModules removeObjectForKey:scriptURL];
+            
+            [moduleValueFunction unprotect];
+            [moduleObject unprotect];
             
 #else
             
@@ -841,15 +860,16 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
             id packageJSON = [NSJSONSerialization JSONObjectWithData:jsonData options:NSJSONReadingMutableLeaves error:nil];
             if (packageJSON != nil) {
                 // we have a package.json, so let's find the `main` key
-                NSString *main = [packageJSON objectForKey:@"main"];
-                if (main) {
-                    // main is always a relative path, so let's transform it to one
-                    if ([module hasPrefix: @"/"]) {
-                        main = [@"." stringByAppendingString:main];
-                    } else if (![module hasPrefix: @"."]) {
-                        main = [@"./" stringByAppendingString:main];
+                NSString *main = [packageJSON isKindOfClass:[NSDictionary class]] ? [packageJSON objectForKey:@"main"] : nil;
+                if ([main isKindOfClass:[NSString class]]) {
+                    // main is always relative to the package's directory.
+                    NSString *packagePath = [moduleURL.path stringByStandardizingPath];
+                    NSString *mainPath = [[packagePath stringByAppendingPathComponent:main] stringByStandardizingPath];
+                    
+                    // A main of "." is the package itself, which would have us looking it up forever. That's index.js.
+                    if (![mainPath isEqualToString:packagePath]) {
+                        return [self resolveModule:mainPath currentURL:currentURL isRequiringCoreModule:isRequiringCore];
                     }
-                    return [self resolveModule:[moduleURL URLByAppendingPathComponent:main].path currentURL:currentURL isRequiringCoreModule:isRequiringCore];
                 }
             }
         }
@@ -922,14 +942,25 @@ __attribute__((noinline)) static void FJSScrubStackBeforeGC(void) {
                 userInfo:nil];*/
     }
     
+    if ([moduleURL isFileURL]) {
+        // A URL made relative to another one isn't equal to an absolute one for the same file, and we don't want to load things twice.
+        moduleURL = [[NSURL fileURLWithPath:[moduleURL path]] URLByStandardizingPath];
+    }
+    
     if ([_cachedModules objectForKey:moduleURL]) {
         return [_cachedModules objectForKey:moduleURL];
     }
     
     
+    // Two modules requiring each other? Do what node does, and return whatever has been exported so far.
+    if ([_loadingModules objectForKey:moduleURL]) {
+        return [[_loadingModules objectForKey:moduleURL] objectForKeyedSubscript:@"exports"];
+    }
+    
     FJSValue *v = [self evaluateModuleAtURL:moduleURL];
     if (v) {
-        [_cachedModules setObject:v forKey:moduleURL];
+        // Our dictionary isn't something the garbage collector knows about.
+        [_cachedModules setObject:[v protect] forKey:moduleURL];
         
         if (_moduleWasLoadedHandler) {
             _moduleWasLoadedHandler(self, v, moduleURL);

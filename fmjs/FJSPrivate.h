@@ -49,6 +49,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)valueWithConstantPointer:(void*)p withSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithClass:(Class)c inRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithCValue:(FJSObjCValue)cvalue inRuntime:(FJSRuntime*)runtime;
++ (instancetype)valueWithNumber:(NSNumber*)number unboxedAsSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithNewObjectInRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithSerializedJSFunction:(NSString*)function inRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithPointer:(void*)p ofType:(char)type inRuntime:(FJSRuntime*)runtime;
@@ -75,7 +76,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable id)instance;
 - (Class)rtClass;
 - (void)setClass:(Class)c;
-- (void)retainReturnValue;
+- (FJSValue*)valueByRetainingReturnedObject;
 
 - (FJSValue*)unwrapValue __attribute__((cf_returns_retained));
 

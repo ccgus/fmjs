@@ -21,6 +21,20 @@ static JSValueRef FJSPrototypeForOBJCInstance(JSContextRef ctx, id instance, NSS
 static JSValueRef FJSToString(JSContextRef ctx, JSObjectRef function, JSObjectRef object, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception);
 static NSString * const FJSDynamicObjCMethodName = @"ƒ";
 
+// Is this an array style lookup (foo[12]) on something with a count? If so, index gets set to NSNotFound when it's out of bounds.
+// objectAtIndexedSubscript: throws for those, and an Objective-C exception can't be allowed to unwind through JavaScriptCore.
+static BOOL FJSIsIndexedLookup(id object, NSString *propertyName, NSUInteger *index) {
+    
+    if (!([object isKindOfClass:[NSArray class]] || [object isKindOfClass:[NSOrderedSet class]]) || !FJSStringIsNumber(propertyName)) {
+        return NO;
+    }
+    
+    NSUInteger idx = [propertyName integerValue];
+    *index = idx < [object count] ? idx : NSNotFound;
+    
+    return YES;
+}
+
 @implementation FJSRuntime (JSCallbacks)
 
 
@@ -75,6 +89,11 @@ static NSString * const FJSDynamicObjCMethodName = @"ƒ";
             if ([objectValueInstance objectForKeyedSubscript:propertyName]) {
                 return YES;
             }
+        }
+        
+        NSUInteger index;
+        if (FJSIsIndexedLookup(objectValueInstance, propertyName, &index)) {
+            return index != NSNotFound;
         }
         
         if (FJSStringIsNumber(propertyName) && [objectValueInstance respondsToSelector:@selector(objectAtIndexedSubscript:)]) {
@@ -398,6 +417,11 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
             objcSubscriptedObjectToReturn = [objectUnwrapped objectForKeyedSubscript:propertyName];
         }
         
+        NSUInteger index;
+        if (!objcSubscriptedObjectToReturn && FJSIsIndexedLookup(objectUnwrapped, propertyName, &index) && index == NSNotFound) {
+            return JSValueMakeUndefined([self contextRef]);
+        }
+        
         if (!objcSubscriptedObjectToReturn && FJSStringIsNumber(propertyName) && [objectUnwrapped respondsToSelector:@selector(objectAtIndexedSubscript:)]) {
             objcSubscriptedObjectToReturn = [objectUnwrapped objectAtIndexedSubscript:[propertyName integerValue]];
         }
@@ -595,6 +619,10 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
             return NO;
         }
         
+        if (![propertyName length]) { // foo[''] = 1;
+            return NO;
+        }
+        
         NSString *setName = [[propertyName substringToIndex:1] uppercaseString];
         setName = [setName stringByAppendingString:[propertyName substringFromIndex:1]];
         setName = [NSString stringWithFormat:@"set%@:", setName];
@@ -782,7 +810,7 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
         return JSValueMakeBoolean([self contextRef], false);
     }
     
-    if ([valueObject isClassMethod] || [valueObject isInstanceMethod]) {
+    if ([valueObject isClassMethod] || [valueObject isInstanceMethod] || [valueObject isCFunction]) {
         
         if ([[valueObject symbol] name]) {
             JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)[[valueObject symbol] name]);

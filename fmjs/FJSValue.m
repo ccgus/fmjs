@@ -35,6 +35,8 @@
 
 @property (assign) BOOL isWeakReference;
 
+@property (strong) FJSValue *structOwner; // For a struct inside of another struct, this is what owns the memory we point to.
+
 @end
 
 // This is used for the unit tests.
@@ -310,9 +312,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     FMAssert(runtime);
     FJSValue *value = [[self alloc] init];
     
-    if ([(__bridge id _Nullable)instance class] == instance) {
-        debug(@"Whooops - using instance instead of a class? (%p)", (__bridge void *)value);
-        FMAssert(NO);
+    if (object_isClass((__bridge id)instance)) {
+        // Classes are objects too, and they show up in places like arrays of classes.
         [value setClass:(__bridge Class _Nonnull)(instance)];
     }
     else {
@@ -355,6 +356,35 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     
     [value setRuntime:runtime];
     //debug(@"weak value: %p", cw);
+    
+    return value;
+}
+
++ (instancetype)valueWithNumber:(NSNumber*)number unboxedAsSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime {
+    
+    FJSObjCValue cv;
+    memset(&cv, 0, sizeof(cv));
+    cv.type = [[sym runtimeType] characterAtIndex:0];
+    
+    switch (cv.type) {
+        case _C_BOOL:       cv.value.boolValue = [number boolValue]; break;
+        case _C_CHR:        cv.value.charValue = [number charValue]; break;
+        case _C_UCHR:       cv.value.ucharValue = [number unsignedCharValue]; break;
+        case _C_SHT:        cv.value.shortValue = [number shortValue]; break;
+        case _C_USHT:       cv.value.ushortValue = [number unsignedShortValue]; break;
+        case _C_INT:        cv.value.intValue = [number intValue]; break;
+        case _C_UINT:       cv.value.uintValue = [number unsignedIntValue]; break;
+        case _C_LNG:        cv.value.longValue = [number longValue]; break;
+        case _C_ULNG:       cv.value.unsignedLongValue = [number unsignedLongValue]; break;
+        case _C_LNG_LNG:    cv.value.longLongValue = [number longLongValue]; break;
+        case _C_ULNG_LNG:   cv.value.unsignedLongLongValue = [number unsignedLongLongValue]; break;
+        case _C_FLT:        cv.value.floatValue = [number floatValue]; break;
+        case _C_DBL:        cv.value.doubleValue = [number doubleValue]; break;
+        default:            FMAssert(NO); break;
+    }
+    
+    FJSValue *value = [self valueWithCValue:cv inRuntime:runtime];
+    [value setSymbol:sym];
     
     return value;
 }
@@ -502,15 +532,33 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     _cValue.value.pointerValue = (void*)o;
 }
 
-- (void)retainReturnValue {
+// ffi_call writes an object it returns right into our storage without retaining it. This hands back a value which does own the object.
+- (FJSValue*)valueByRetainingReturnedObject {
     
     FMAssert([[_symbol symbolType] isEqualToString:@"retval"]); // Why are we here otherwise?
     
-    if ([[_symbol symbolType] isEqualToString:@"retval"] && [[_symbol runtimeType] isEqualToString:@"@"]) {
-        // OK, we've got an instance set in the return storage, but it hasn't been retained yet. Let's make that happen.
-        CFRetain((CFTypeRef)_cValue.value.pointerValue);
+    // Only look at the prefix. Functions use a plain "@", but block signatures also have the class name (@"NSString"), and blocks are "@?".
+    if (![[_symbol runtimeType] hasPrefix:@"@"]) {
+        return self;
     }
     
+    CFTypeRef returned = _cValue.value.pointerValue;
+    
+    // We never owned this, so make sure dealloc doesn't release it.
+    _cValue.type = _C_VOID;
+    _cValue.value.pointerValue = NULL;
+    
+    if ([(__bridge id)returned isKindOfClass:[FJSValue class]]) {
+        return (__bridge FJSValue*)returned;
+    }
+    
+    FJSValue *value = [FJSValue valueWithInstance:returned inRuntime:_runtime]; // This will be a JS null if returned is NULL.
+    
+    if ([value isInstance] && [[_symbol runtimeType] isEqualToString:@"@"]) {
+        [value setSymbol:_symbol];
+    }
+    
+    return value;
 }
 
 - (void)setClass:(Class)c {
@@ -590,7 +638,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             return [self toJSArray];
         }
         
-        return FJSNativeObjectToJSValue(instance, [[self runtime] jsContext]);
+        JSValueRef native = FJSNativeObjectToJSValue(instance, [[self runtime] jsContext]);
+        return native ? native : ret; // Not everything has a native JS type.
     }
     
     return ret;
@@ -669,6 +718,19 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             case _C_CHARPTR: {
                 if (_cValue.value.cStringLocation) {
                     JSStringRef string = JSStringCreateWithUTF8CString(_cValue.value.cStringLocation);
+                    _jsValRef = JSValueMakeString([_runtime contextRef], string);
+                    JSStringRelease(string);
+                }
+                else {
+                    _jsValRef = JSValueMakeNull([_runtime contextRef]);
+                }
+                break;
+            }
+                
+            case _C_SEL: {
+                // Selectors are passed in as strings, so that's how they come back out.
+                if (_cValue.value.selectorValue) {
+                    JSStringRef string = JSStringCreateWithCFString((__bridge CFStringRef)NSStringFromSelector(_cValue.value.selectorValue));
                     _jsValRef = JSValueMakeString([_runtime contextRef], string);
                     JSStringRelease(string);
                 }
@@ -795,9 +857,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     return [NSString stringWithFormat:@"%@ - <%p> %@ (%@ native)", [super description], (__bridge void *)obj, objd, _isJSNative ? @"js" : @"c"];
 }
 
-- (BOOL)setValue:(FJSValue*)value onStructFieldNamed:(NSString*)structFieldName {
+- (nullable FJSStructSymbol*)structFieldNamed:(NSString*)structFieldName {
     
-    // FIXME: Need more tests for the setValue:onStructFieldNamed: types."
     FMAssert(_cValue.type == _C_STRUCT_B);
     
     FJSSymbol *structSym = [self symbol];
@@ -808,194 +869,92 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     
     FJSSymbol *structInfoSym = [FJSSymbol symbolForName:name];
     FMAssert(structInfoSym);
-#ifdef DEBUG
-    FJSStructSymbol *structFieldSym = [structInfoSym structFieldNamed:structFieldName];
-    FMAssert(structFieldSym);
-#endif
     
-    
-    FJSStructSymbol *foundType = nil;
-    size_t offset = 0;
-    
-    for (FJSStructSymbol *ss in [structInfoSym structFields]) {
-        if ([[ss name] isEqualToString:structFieldName]) {
-            foundType = ss;
-            break;
-        }
-        offset += [ss size];
-    }
-    
-    void *loc = (char*)_cValue.value.pointerValue + offset;
-    
-    switch ([foundType type]) {
-        case _C_DBL: {
-            double d = [value toDouble];
-            memcpy(loc, &d, sizeof(d));
-            return YES;
-        }
-            break;
-            /*
-        case _C_FLT:
-            cv.value.floatValue = *((float *)loc);
-            break;
-            
-        case _C_INT:
-            cv.value.intValue = *((int *)loc);
-            break;
-            
-        case _C_UINT:
-            cv.value.uintValue = *((unsigned int *)loc);
-            break;
-            
-        case _C_LNG:
-            cv.value.longValue = *((long *)loc);
-            break;
-            */
-        case _C_ULNG: {
-            unsigned long l = [value toLongLong];
-            memcpy(loc, &l, sizeof(l));
-            return YES;
-        }
-            break;
-            /*
-        case _C_LNG_LNG:
-            cv.value.longLongValue = *((long long *)loc);
-            break;
-            */
-        case _C_ULNG_LNG: {
-            unsigned long long l = [value toLongLong];
-            memcpy(loc, &l, sizeof(l));
-            return YES;
-        }
-            break;
-            
-        case _C_STRUCT_B: {
-            FMAssert(_madePointerMemory);
-            FMAssert(_madePointerMemorySize);
-            FMAssert([self structSize] >= [value structSize]);
-            memcpy(loc, [value structLocation], [value structSize]);
-        }
-            break;
-        
-        default:
-            FMAssert(NO);
-            break;
-    }
-    
-    
-    
-    return NO;
+    return [structInfoSym structFieldNamed:structFieldName];
 }
 
-- (size_t)structSize {
-    FMAssert(_cValue.type == _C_STRUCT_B);
+- (BOOL)setValue:(FJSValue*)value onStructFieldNamed:(NSString*)structFieldName {
     
-    size_t size = 0;
-    FJSSymbol *structSym = [self symbol];
-    NSString *name = [structSym structName];
-    FJSSymbol *structInfoSym = [FJSSymbol symbolForName:name];
-    for (FJSStructSymbol *ss in [structInfoSym structFields]) {
-        size += [ss size];
+    FJSStructSymbol *field = [self structFieldNamed:structFieldName];
+    if (!field) {
+        return NO;
     }
     
-    FMAssert(size);
+    void *loc = (char*)_cValue.value.pointerValue + [field offset];
     
-    return size;
+    if ([field type] == _C_STRUCT_B) {
+        
+        // The names have to match, otherwise we could be writing past the end of the field.
+        if (![value isStruct] || ![[[value symbol] structName] isEqualToString:[field structName]]) {
+            NSString *reason = [NSString stringWithFormat:@"The struct field '%@' needs to be set to a %@.", structFieldName, [field structName]];
+            [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
+            return NO;
+        }
+        
+        memmove(loc, [value structLocation], [field size]); // memmove, because of things like r.size = r.size
+        return YES;
+    }
+    
+    FJSObjCValue cv;
+    memset(&cv, 0, sizeof(cv));
+    
+    switch ([field type]) {
+        case _C_DBL:        cv.value.doubleValue = [value toDouble]; break;
+        case _C_FLT:        cv.value.floatValue = [value toDouble]; break;
+        case _C_BOOL:       cv.value.boolValue = [value toBOOL]; break;
+        case _C_CHR:        cv.value.charValue = [value toLongLong]; break;
+        case _C_UCHR:       cv.value.ucharValue = [value toLongLong]; break;
+        case _C_SHT:        cv.value.shortValue = [value toLongLong]; break;
+        case _C_USHT:       cv.value.ushortValue = [value toLongLong]; break;
+        case _C_INT:        cv.value.intValue = (int)[value toLongLong]; break;
+        case _C_UINT:       cv.value.uintValue = (unsigned int)[value toLongLong]; break;
+        case _C_LNG:        cv.value.longValue = [value toLongLong]; break;
+        case _C_ULNG:       cv.value.unsignedLongValue = [value toLongLong]; break;
+        case _C_LNG_LNG:    cv.value.longLongValue = [value toLongLong]; break;
+        case _C_ULNG_LNG:   cv.value.unsignedLongLongValue = [value toLongLong]; break;
+        default:
+            FMAssert(NO);
+            return NO;
+    }
+    
+    memcpy(loc, &cv.value, [field size]); // Everything in the union starts at the same address.
+    
+    return YES;
 }
 
 - (FJSValue*)valueFromStructFieldNamed:(NSString*)structFieldName {
     
-    FMAssert(_cValue.type == _C_STRUCT_B);
-
-    FJSSymbol *structSym = [self symbol];
-    FMAssert(structSym);
-
-    NSString *name = [structSym structName];
-    FMAssert(name);
+    FJSStructSymbol *field = [self structFieldNamed:structFieldName];
+    FMAssert(field);
     
-    FJSSymbol *structInfoSym = [FJSSymbol symbolForName:name];
-    FMAssert(structInfoSym);
-#ifdef DEBUG
-    FJSStructSymbol *structFieldSym = [structInfoSym structFieldNamed:structFieldName];
-    FMAssert(structFieldSym);
-#endif
-    
-    
-    FJSStructSymbol *foundType = nil;
-    size_t offset = 0;
-    
-    for (FJSStructSymbol *ss in [structInfoSym structFields]) {
-        if ([[ss name] isEqualToString:structFieldName]) {
-            foundType = ss;
-            break;
-        }
-        offset += [ss size];
-    }
-    
-    void *loc = (char*)_cValue.value.pointerValue + offset;
+    void *loc = (char*)_cValue.value.pointerValue + [field offset];
     
     FJSObjCValue cv;
-    cv.type = [foundType type];
-    switch (cv.type) {
-        case _C_DBL:
-            cv.value.doubleValue = *((double *)loc);
-            break;
-            
-        case _C_FLT:
-            cv.value.floatValue = *((float *)loc);
-            break;
-            
-        case _C_INT:
-            cv.value.intValue = *((int *)loc);
-            break;
-            
-        case _C_UINT:
-            cv.value.uintValue = *((unsigned int *)loc);
-            break;
-            
-        case _C_LNG:
-            cv.value.longValue = *((long *)loc);
-            break;
-            
-        case _C_ULNG:
-            cv.value.unsignedLongValue = *((unsigned long *)loc);
-            break;
-            
-        case _C_LNG_LNG:
-            cv.value.longLongValue = *((long long *)loc);
-            break;
-            
-        case _C_ULNG_LNG:
-            cv.value.unsignedLongLongValue = *((unsigned long long *)loc);
-            break;
-        
-        case _C_STRUCT_B: {
-            // Whoa cool. We found a struct in a struct. CGRect maybe?
-            cv.value.pointerValue = loc;
-        }
-            break;
-            
-        default:
-            FMAssert(NO);
-            break;
-    }
+    memset(&cv, 0, sizeof(cv));
+    cv.type = [field type];
     
+    if (cv.type == _C_STRUCT_B) {
+        // Whoa cool. We found a struct in a struct. CGRect maybe?
+        cv.value.pointerValue = loc;
+    }
+    else if (FJSTypeEncodingIsNumeric(cv.type)) {
+        memcpy(&cv.value, loc, [field size]); // Everything in the union starts at the same address.
+    }
+    else {
+        FMAssert(NO);
+    }
     
     FJSValue *v = [FJSValue valueWithCValue:cv inRuntime:_runtime];
     
-    if ([foundType structName]) {
-        FJSSymbol *subStructSymbol = [FJSSymbol symbolForName:[foundType structName]];
+    if ([field structName]) {
+        FJSSymbol *subStructSymbol = [FJSSymbol symbolForName:[field structName]];
         FMAssert(subStructSymbol);
         [v setSymbol:subStructSymbol];
-        
+        [v setStructOwner:self];
     }
     
     return v;
 }
-
-
-
-
 
 - (ffi_type*)FFIType {
     return [self FFITypeWithHint:nil];
@@ -1281,6 +1240,12 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     }
     
     if ([type isEqualToString:@":"]) {
+        
+        if (JSValueIsNull([_runtime contextRef], _jsValRef) || JSValueIsUndefined([_runtime contextRef], _jsValRef)) {
+            _cValue.type = _C_SEL;
+            _cValue.value.selectorValue = NULL;
+            return YES;
+        }
         
         if (JSValueIsString([_runtime contextRef], _jsValRef)) {
             JSStringRef resultStringJS = JSValueToStringCopy([_runtime contextRef], _jsValRef, NULL);

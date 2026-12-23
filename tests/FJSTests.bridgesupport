@@ -191,5 +191,30 @@
     
     <constant name='FJSRuntimeTestCGRect' type='{CGRect={CGPoint=ff}{CGSize=ff}}' type64='{CGRect={CGPoint=dd}{CGSize=dd}}'/>
 
+    <struct name='FJSPaddedStruct' type='{FJSPaddedStruct="i"i"d"d"f"f}'/>
+    <struct name='FJSNestedPaddedStruct' type='{FJSNestedPaddedStruct="c"c"inner"{FJSPaddedStruct}}'/>
+    
+    <struct name='FJSMixedStruct' type='{FJSMixedStruct="b"B"q"q"s"s"c"c}'/>
+    
+    <function name='FJSMakeMixedStruct'>
+        <retval type='{FJSMixedStruct=Bqsc}'/>
+    </function>
+    
+    <function name='FJSMakePaddedStruct'>
+        <arg type='i'/>
+        <arg type='d'/>
+        <arg type='f'/>
+        <retval type='{FJSPaddedStruct=idf}'/>
+    </function>
+    
+    <function name='FJSSumPaddedStruct'>
+        <arg type='{FJSPaddedStruct=idf}'/>
+        <retval type='d'/>
+    </function>
+    
+    <class name='FJSBridgeEdgeCases'>
+        <method selector='overloaded:'>
+        </method>
+    </class>
     
 </signatures>

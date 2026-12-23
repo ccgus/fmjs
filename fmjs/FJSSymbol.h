@@ -48,6 +48,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSString*)structName;
 - (NSArray*)structFields;
 - (size_t)structSize;
+- (size_t)structAlignment;
 - (nullable FJSStructSymbol*)structFieldNamed:(NSString*)name;
 
 - (void)unmangleArgs;
@@ -56,6 +57,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface FJSStructSymbol : NSObject
 @property (assign) size_t size;
+@property (assign) size_t alignment;
+@property (assign) size_t offset; // From the start of the struct, including any padding.
 @property (assign) char type;
 @property (strong) NSString *name;
 @property (strong) NSString *structName;

@@ -57,13 +57,16 @@
     FMAssert(function);
     
     if ([function isJSFunction]) {
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        // Not dispatch_sync, since that's free to run the block on the current thread (which might be the main one).
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
             [function callWithArguments:@[]];
         });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         
     }
     else {
-        NSLog(@"asyncOnMain passed a non function object: %@", function);
+        NSLog(@"syncOnBackground passed a non function object: %@", function);
     }
 }
 

@@ -196,6 +196,14 @@
     
     <struct name='FJSMixedStruct' type='{FJSMixedStruct="b"B"q"q"s"s"c"c}'/>
     
+    <!-- d is really a double. This is on purpose, see testUnnamedStructWithDifferentDefinition. -->
+    <struct name='FJSMismatchedStruct' type='{FJSMismatchedStruct="i"i"d"i}'/>
+    <class name='FJSStructTests'>
+        <method class_method='true' selector='mismatchedStruct'>
+            <retval type='{_FJSMismatchedStruct=id}'/>
+        </method>
+    </class>
+    
     <function name='FJSMakeMixedStruct'>
         <retval type='{FJSMixedStruct=Bqsc}'/>
     </function>

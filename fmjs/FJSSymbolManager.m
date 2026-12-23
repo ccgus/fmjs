@@ -24,6 +24,7 @@
 @property (strong) FJSSymbol *currentClass;
 @property (strong) FJSSymbol *currentMethod;
 @property (strong) FJSSymbol *currentCFType;
+@property (assign) NSInteger methodTypeDepth; // Greater than 1 when we're in the arguments of a block or function pointer.
 @property (strong) NSMutableDictionary *symbols;
 @property (strong) NSMutableDictionary *cfTypeToSymbolLUT;
 @property (strong) NSArray *symNames;
@@ -214,6 +215,7 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     }
     else if ([elementName isEqualToString:@"method"]) {
         _currentMethod = sym;
+        _methodTypeDepth = 0;
         NSString *s = [attributeDict objectForKey:@"selector"];
         assert(s);
         if (s) {
@@ -237,6 +239,22 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
 #endif
     }
     
+    
+    if (_currentMethod && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
+        
+        _methodTypeDepth++;
+        
+        // Hang on to the names of structs, since the runtime doesn't always have them. See FJSNamedStructType.
+        if (_methodTypeDepth == 1 && [type hasPrefix:@"{"]) {
+            
+            if (![_currentMethod bridgeStructTypes]) {
+                [_currentMethod setBridgeStructTypes:[NSMutableDictionary dictionary]];
+            }
+            
+            NSInteger index = [elementName isEqualToString:@"retval"] ? -1 : [[attributeDict objectForKey:@"index"] integerValue];
+            [[_currentMethod bridgeStructTypes] setObject:type forKey:@(index)];
+        }
+    }
     
     if (_currentFunction && [elementName isEqualToString:@"arg"]) {
         
@@ -301,6 +319,9 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     }
     else if ([elementName isEqualToString:@"method"]) {
         _currentMethod = nil;
+    }
+    else if (_currentMethod && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
+        _methodTypeDepth--;
     }
     else if ([elementName isEqualToString:@"cftype"]) {
         _currentCFType = nil;

@@ -809,8 +809,16 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
             FJSSymbol *structSym = [self symbol];
             NSString *name = [structSym structName];
             FJSSymbol *structInfoSym = [FJSSymbol symbolForName:name];
-            FMAssert(structInfoSym);
             _madePointerMemorySize = [structInfoSym structSize];
+            
+            if (!_madePointerMemorySize) {
+                // Anonymous structs (NSOperatingSystemVersion is {?=qqq}) don't have a name to look up, so go by the encoding.
+                // We need the real size here, because whoever asked for the storage is going to write the whole struct to it.
+                NSUInteger encodedSize = 0;
+                NSGetSizeAndAlignment([[structSym runtimeType] UTF8String], &encodedSize, NULL);
+                _madePointerMemorySize = encodedSize;
+            }
+            
             FMAssert(_madePointerMemorySize);
             
             _cValue.value.pointerValue = calloc(1, _madePointerMemorySize);

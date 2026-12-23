@@ -26,6 +26,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (strong) NSMutableArray *classMethods;
 @property (strong) NSMutableArray *instanceMethods;
 @property (strong) FJSSymbol *returnValue;
+@property (strong) NSMutableDictionary<NSNumber*, NSString*> *bridgeStructTypes; // For methods in bridgesupport. Argument index -> struct type, with -1 for the return value.
 @property (assign) BOOL isClassMethod;
 @property (assign) BOOL isCFType;
 @property (assign) BOOL cfTypeReturnsRetained;

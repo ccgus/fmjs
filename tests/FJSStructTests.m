@@ -1,3 +1,4 @@
+#import <malloc/malloc.h>
 #import <XCTest/XCTest.h>
 #import "FJSSimpleTests.h" // For some inline test functions.
 #import "FJSFFI.h"
@@ -29,6 +30,11 @@ typedef struct {
     short s;
     char c;
 } FJSMixedStruct;
+
+typedef struct {
+    int i;
+    double d;
+} FJSMismatchedStruct;
 
 @interface FJSStructTests : XCTestCase
 
@@ -571,6 +577,76 @@ typedef struct {
     XCTAssert(FJSEqualFloats(r->length, 32), @"Got %ld", r->length);
     
     [rt shutdown];
+}
+
+- (void)testAnonymousStructReturnValue {
+    
+    // NSOperatingSystemVersion's encoding is {?=qqq}, so there's no name to look up in bridgesupport.
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    FJSValue *v = [rt evaluateScript:@"NSProcessInfo.processInfo().operatingSystemVersion();"];
+    XCTAssert([v isStruct]);
+    
+    NSOperatingSystemVersion *version = [v structLocation];
+    XCTAssert(version);
+    XCTAssert(malloc_size(version) >= sizeof(NSOperatingSystemVersion));
+    
+    NSOperatingSystemVersion expected = [[NSProcessInfo processInfo] operatingSystemVersion];
+    XCTAssertEqual(version->majorVersion, expected.majorVersion);
+    XCTAssertEqual(version->minorVersion, expected.minorVersion);
+    XCTAssertEqual(version->patchVersion, expected.patchVersion);
+    
+    // bridgesupport does know the name for this method's return value, so the fields should work.
+    v = [rt evaluateScript:@"var v = NSProcessInfo.processInfo().operatingSystemVersion(); [v.majorVersion, v.minorVersion, v.patchVersion].join();"];
+    NSString *joined = [NSString stringWithFormat:@"%ld,%ld,%ld", expected.majorVersion, expected.minorVersion, expected.patchVersion];
+    XCTAssertEqualObjects([v toObject], joined);
+    
+    // Set a field, and pass it back to a method.
+    XCTAssert([[rt evaluateScript:@"NSProcessInfo.processInfo().isOperatingSystemAtLeastVersion(v);"] toBOOL]);
+    XCTAssert(![[rt evaluateScript:@"v.majorVersion += 1; NSProcessInfo.processInfo().isOperatingSystemAtLeastVersion(v);"] toBOOL]);
+    
+    // This one isn't in bridgesupport, so there's a name on only one side.
+    v = [rt evaluateScript:@"FJSStructTests.majorVersionOf(v);"];
+    XCTAssertEqual([v toInt], expected.majorVersion + 1);
+    
+    [rt shutdown];
+}
+
+- (void)testNSAffineTransformStructFields {
+    
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    FJSValue *v = [rt evaluateScript:@"var t = NSAffineTransform.transform(); t.translateXBy_yBy_(12, 34); var s = t.transformStruct(); [s.m11, s.m12, s.m21, s.m22, s.tX, s.tY].join();"];
+    XCTAssertEqualObjects([v toObject], @"1,0,0,1,12,34");
+    
+    v = [rt evaluateScript:@"s.tX = 56; t.setTransformStruct_(s); t.transformStruct().tX;"];
+    XCTAssertEqual([v toDouble], 56);
+    
+    [rt shutdown];
+}
+
+- (void)testUnnamedStructWithDifferentDefinition {
+    
+    // FJSTests.bridgesupport has the wrong type for d, so its offsets can't be trusted and we shouldn't offer up the fields.
+    FJSRuntime *rt = [FJSRuntime new];
+    
+    FJSValue *v = [rt evaluateScript:@"var m = FJSStructTests.mismatchedStruct(); m;"];
+    XCTAssert([v isStruct]);
+    
+    FJSMismatchedStruct *m = [v structLocation];
+    XCTAssertEqual(m->i, 7);
+    XCTAssertEqual(m->d, 1.5);
+    XCTAssert([[rt evaluateScript:@"m.i === undefined && m.d === undefined"] toBOOL]);
+    
+    [rt shutdown];
+}
+
++ (FJSMismatchedStruct)mismatchedStruct {
+    return (FJSMismatchedStruct){ .i = 7, .d = 1.5 };
+}
+
++ (NSInteger)majorVersionOf:(NSOperatingSystemVersion)version {
+    return version.majorVersion;
 }
 
 - (void)testPrintCGRect {

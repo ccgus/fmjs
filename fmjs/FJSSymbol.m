@@ -44,6 +44,7 @@
     sym->_classMethods = _classMethods;
     sym->_instanceMethods = _instanceMethods;
     sym->_returnValue = _returnValue;
+    sym->_bridgeStructTypes = _bridgeStructTypes;
     sym->_isClassMethod = _isClassMethod;
     sym->_isCFType = _isCFType;
     sym->_cfTypeReturnsRetained = _cfTypeReturnsRetained;
@@ -369,6 +370,47 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
     }
 }
 
+// The runtime encodes typedef'd structs without a tag as {?=qqq}, but bridgesupport knows their names. If the bridgesupport
+// entry for this method names the struct, and its fields match the encoding, return a type with the name in it
+// ({NSOperatingSystemVersion=qqq}) so the fields can be looked up. Otherwise, return the type unchanged.
+static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL isClassMethod, NSInteger index) {
+    
+    if (![type hasPrefix:@"{?="]) {
+        return type;
+    }
+    
+    NSString *fields = [type substringFromIndex:[@"{?" length]];
+    
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        
+        FJSSymbol *classSymbol = [FJSSymbol symbolForName:NSStringFromClass(k)];
+        
+        for (FJSSymbol *method in isClassMethod ? [classSymbol classMethods] : [classSymbol instanceMethods]) {
+            
+            NSString *bridgeType = [[method bridgeStructTypes] objectForKey:@(index)];
+            if (!bridgeType || [method selector] != selector || ![bridgeType hasSuffix:fields]) {
+                continue;
+            }
+            
+            NSString *name = FJSStructNameFromRuntimeType(bridgeType);
+            FJSSymbol *structSymbol = name ? [FJSSymbol symbolForName:name] : nil;
+            if (![[structSymbol symbolType] isEqualToString:@"struct"]) {
+                continue;
+            }
+            
+            // {NSOperatingSystemVersion="majorVersion"q"minorVersion"q"patchVersion"q} -> {NSOperatingSystemVersion=qqq}
+            // These have to match, since the bridgesupport definition is where we get the field offsets. (It has NSDecimal's bitfields as ints).
+            NSString *definition = [[structSymbol runtimeType] stringByReplacingOccurrencesOfString:@"\"[^\"]*\"" withString:@"" options:NSRegularExpressionSearch range:NSMakeRange(0, [[structSymbol runtimeType] length])];
+            NSString *namedType = [NSString stringWithFormat:@"{%@%@", name, fields];
+            if ([definition isEqualToString:namedType]) {
+                return namedType;
+            }
+        }
+    }
+    
+    return type;
+}
+
 - (FJSSymbol*)methodNamed:(NSString*)methodName isClass:(BOOL)isClassMethod {
     return [self methodNamed:methodName isClass:isClassMethod allowCollapsedLookup:YES];
 }
@@ -452,7 +494,7 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
         
         if ([methodSignature methodReturnType]) {
             FJSSymbol *returnValue = [FJSSymbol new];
-            [returnValue setRuntimeType:[NSString stringWithFormat:@"%s", [methodSignature methodReturnType]]];
+            [returnValue setRuntimeType:FJSNamedStructType([NSString stringWithFormat:@"%s", [methodSignature methodReturnType]], c, selector, isClassMethod, -1)];
             [returnValue setSymbolType:@"retval"];
             [methodSymbol setReturnValue:returnValue];
         }
@@ -465,7 +507,7 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
             }
             
             FJSSymbol *argument = [FJSSymbol new];
-            [argument setRuntimeType:[NSString stringWithFormat:@"%s", [methodSignature getArgumentTypeAtIndex:idx]]];
+            [argument setRuntimeType:FJSNamedStructType([NSString stringWithFormat:@"%s", [methodSignature getArgumentTypeAtIndex:idx]], c, selector, isClassMethod, (NSInteger)idx - 2)];
             [[methodSymbol arguments] addObject:argument];
         }
         

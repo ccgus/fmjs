@@ -261,6 +261,15 @@ static BOOL FJSRuntimeTypeIsObject(NSString *runtimeType) {
             if (![[argSym runtimeType] isEqualToString:symbolRTType]) {
                 
                 BOOL looksReasonable = (FJSRuntimeTypeIsObject([argSym runtimeType]) && ([symbolRTType hasPrefix:@"^{C"] || [symbolRTType hasPrefix:@"{"]));
+                if (!looksReasonable && ([[argSym runtimeType] hasPrefix:@"{?="] || [symbolRTType hasPrefix:@"{?="])) {
+                    // We only know the name of one of these ({NSOperatingSystemVersion=qqq} and {?=qqq}), so go by what's in them.
+                    NSRange argFields = [[argSym runtimeType] rangeOfString:@"="];
+                    NSRange symbolFields = [symbolRTType rangeOfString:@"="];
+                    if ([[argSym runtimeType] hasPrefix:@"{"] && [symbolRTType hasPrefix:@"{"] && argFields.location != NSNotFound && symbolFields.location != NSNotFound) {
+                        looksReasonable = [[[argSym runtimeType] substringFromIndex:argFields.location] isEqualToString:[symbolRTType substringFromIndex:symbolFields.location]];
+                    }
+                }
+                
                 if (!looksReasonable && [symbolRTType hasPrefix:@"{C"]) {
                     // This is a horrible hack. How can we fix the general case for this?
                     // got {CGSize=dd} when {CGSize="width"d"height"d} was needed.

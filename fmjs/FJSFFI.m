@@ -283,6 +283,11 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got %@ when %@ was needed.", idx, NSStringFromClass([[v instance] class]), [argSymbol runtimeType]];
         }
         
+        if ([[argSymbol runtimeType] hasPrefix:@"^?"] && ![v isNull] && ![v isUndefined] && ([v isJSNative] || [v isInstance] || [v isClass] || [v isBlock] || ![v cValue].type)) {
+            // This is going to get called, so it can't be just anything.
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A pointer to a C function was needed.", idx];
+        }
+        
         if ([[argSymbol runtimeType] hasPrefix:@"["] && ![v isNull] && ![v isUndefined]) {
             // uuid_t is [16C], which is a pointer to 16 bytes by the time it's an argument.
             FJSPointer *pointer = ![v isJSNative] && [v isInstance] && [[v instance] isKindOfClass:[FJSPointer class]] ? [v instance] : nil;

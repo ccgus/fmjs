@@ -166,7 +166,9 @@ return ret;
 #if SQLITE_VERSION_NUMBER >= 3007017
     NSString *s = NSFileTypeForHFSTypeCode([self applicationID]);
     
-    assert([s length] == 6);
+    if ([s length] != 6) { // This is what we get for a database which hasn't had one set.
+        return nil;
+    }
     
     s = [s substringWithRange:NSMakeRange(1, 4)];
     

@@ -3419,6 +3419,148 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     [runtime shutdown];
 }
 
+- (void)testFunctionsWithCallbacks {
+    
+    // The arguments of a block or function pointer used to be counted as arguments of the function it's being passed to.
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    __block NSInteger elementCount = 0;
+    runtime[@"countElement"] = ^(const CGPathElement *element) { elementCount++; };
+    [runtime evaluateScript:@"CGPathApplyWithBlock(CGPathCreateWithRect(CGRectMake(0, 0, 5, 5), null), countElement);"];
+    XCTAssertEqual(elementCount, 5);
+    
+    [runtime evaluateScript:@"CFArrayApplyFunction(NSArray.array(), CFRangeMake(0, 0), null, null);"];
+    [runtime shutdown];
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    [runtime evaluateScript:@"CFArrayApplyFunction(NSArray.arrayWithObject(1), CFRangeMake(0, 1), 'abc', null);"];
+    [runtime evaluateScript:@"NSMutableArray.arrayWithArray([2, 1]).sortUsingFunction_context(NSDate.date(), null);"];
+    XCTAssertEqual([exceptions count], 2, @"%@", exceptions);
+    [runtime shutdown];
+}
+
+- (void)testRuntimeCallingIntoAnotherRuntime {
+    
+    FJSRuntime *a = [self runtimeFailingOnExceptions];
+    FJSRuntime *b = [self runtimeFailingOnExceptions];
+    
+    @autoreleasepool {
+        // This used to assert, even in release builds.
+        [b evaluateScript:@"var o = { get x() { return '' + NSString.stringWithString('hi'); } };"];
+        a[@"lookup"] = ^id(void) { return [b[@"o"][@"x"] toObject]; };
+        XCTAssertEqualObjects([[a evaluateScript:@"lookup()"] toObject], @"hi");
+        XCTAssertNotNil([[a evaluateScript:@"NSDate.date()"] toObject]);
+        
+        // And these would hand a JSValueRef from one runtime to the other.
+        [b evaluateScript:@"var plain = {x: 5}; var rect = CGRectMake(1, 2, 3, 4);"];
+        a[@"getPlain"] = ^id(void) { return b[@"plain"]; };
+        a[@"getRect"]  = ^id(void) { return b[@"rect"]; };
+        XCTAssertEqual([[a evaluateScript:@"getPlain().x"] toInt], 5);
+        XCTAssertEqual([[a evaluateScript:@"getRect().size.width"] toInt], 3);
+        
+        [a evaluateScript:@"function width(r) { return r.size.width; }"];
+        XCTAssertEqual([[a callFunctionNamed:@"width" withArguments:@[b[@"rect"]]] toInt], 3);
+        XCTAssertEqual([[a[@"width"] callWithArguments:@[b[@"rect"]]] toInt], 3);
+        
+        a[@"lookup"] = nil;
+        a[@"getPlain"] = nil;
+        a[@"getRect"] = nil;
+        [b evaluateScript:@"o = null; plain = null; rect = null;"];
+    }
+    
+    [a shutdown];
+    [b shutdown];
+}
+
+- (void)testStructOutlivingItsRuntime {
+    
+    FJSRuntime *b = [self runtimeFailingOnExceptions];
+    
+    @autoreleasepool {
+        FJSRuntime *a = [self runtimeFailingOnExceptions];
+        b[@"r"] = [a evaluateScript:@"CGRectMake(1, 2, 3, 4)"];
+        [a shutdown];
+    }
+    
+    [b evaluateScript:@"r.origin.x = 7;"];
+    XCTAssertTrue(CGRectEqualToRect([b[@"r"] toCGRect], CGRectMake(7, 2, 3, 4)));
+    
+    b[@"r"] = nil;
+    [b shutdown];
+}
+
+- (void)testStoringStructs {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    NSMutableArray *a = [NSMutableArray arrayWithObject:@1];
+    
+    @autoreleasepool {
+        runtime[@"d"] = d;
+        runtime[@"a"] = a;
+        [runtime evaluateScript:@"d.r = CGRectMake(1, 2, 3, 4); a[0] = NSMakeRange(5, 6);"];
+        runtime[@"d"] = nil;
+        runtime[@"a"] = nil;
+    }
+    
+    // These used to be a pointer to memory which was long gone.
+    XCTAssertEqualObjects(d, @{@"r": @"{{1, 2}, {3, 4}}"});
+    XCTAssertEqualObjects(a, @[@"{5, 6}"]);
+    
+    [runtime shutdown];
+}
+
+- (void)testMutableArraySplice {
+    
+    NSMutableArray *exceptions = [NSMutableArray array];
+    FJSRuntime *runtime = [self runtimeCollectingExceptionsIn:exceptions];
+    
+    NSDictionary *scripts = @{
+        @"a.splice(1, 0, 'x', 'y')":        @"1,x,y,2,3",
+        @"a.splice(0, 2, 'x')":             @"x,3",
+        @"a.splice(-1)":                    @"1,2",
+        @"a.splice()":                      @"1,2,3",
+        @"a.splice(1e30, 1e30, 'x')":       @"1,2,3,x",
+        @"a.unshift('x', 'y')":             @"x,y,1,2,3",
+    };
+    
+    for (NSString *script in scripts) {
+        NSString *fullScript = [NSString stringWithFormat:@"var a = NSMutableArray.arrayWithArray([1, 2, 3]); %@; a.componentsJoinedByString(',')", script];
+        XCTAssertEqualObjects([[runtime evaluateScript:fullScript] toObject], [scripts objectForKey:script], @"%@", script);
+    }
+    
+    XCTAssertEqualObjects([[runtime evaluateScript:@"a = NSMutableArray.arrayWithArray([1, 2, 3]); a.splice(0, 2).join()"] toObject], @"1,2");
+    XCTAssertEqual([exceptions count], 0, @"%@", exceptions);
+    
+    // The array shouldn't be changed if something's wrong.
+    [runtime evaluateScript:@"a.splice(0, 1, 'x', null);"];
+    XCTAssertEqual([exceptions count], 1, @"%@", exceptions);
+    XCTAssertEqualObjects([[runtime evaluateScript:@"a.componentsJoinedByString(',')"] toObject], @"3");
+    
+    [runtime evaluateScript:@"NSMutableArray.array().splice.call([1, 2], 0, 1);"];
+    XCTAssertEqual([exceptions count], 2, @"%@", exceptions);
+    
+    [runtime evaluateScript:@"a = null;"];
+    [runtime shutdown];
+}
+
+- (void)testDatabaseWithNothingSet {
+    
+    FJSRuntime *runtime = [self runtimeFailingOnExceptions];
+    
+    @autoreleasepool {
+        [runtime evaluateScript:@"var db = FJSDatabase.databaseWithPath(null); db.open();"];
+        XCTAssertNil([[runtime evaluateScript:@"db.applicationIDString()"] toObject]);
+        XCTAssertEqualObjects([[runtime evaluateScript:@"db.setApplicationIDString('abcd'); db.applicationIDString()"] toObject], @"abcd");
+        XCTAssertFalse([[runtime evaluateScript:@"db.setKey(null)"] toBOOL]);
+        XCTAssertFalse([[runtime evaluateScript:@"db.rekey(null)"] toBOOL]);
+        [runtime evaluateScript:@"db.close(); db = null;"];
+    }
+    
+    [runtime shutdown];
+}
+
 - (void)testBlockReturningNil {
     
     FJSRuntime *runtime = [self runtimeFailingOnExceptions];

@@ -551,19 +551,10 @@ static JSStringRef FJSCreateJSString(NSString *string) {
         return;
     }
     
-    if ([object isKindOfClass:[FJSValue class]] && [(FJSValue *)object runtime] && [(FJSValue *)object runtime] != self && ![(FJSValue *)object isStruct]) {
-        // JavaScript values can't be shared between runtimes, but what's inside of them can be.
-        object = [(FJSValue *)object toObject];
-        if (!object) {
-            object = [FJSValue valueWithNullInRuntime:self];
-        }
-    }
-    
-    
     FJSValue *value = nil;
     
     if ([object isKindOfClass:[FJSValue class]]) {
-        value = object;
+        value = [(FJSValue *)object runtime] == self ? object : [(FJSValue *)object valueForUseInRuntime:self];
     }
     else if (object == [object class]) {
         value = [FJSValue valueWithClass:(object) inRuntime:self];

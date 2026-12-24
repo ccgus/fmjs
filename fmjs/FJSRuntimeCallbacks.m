@@ -394,6 +394,81 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
 }
 
 
+// JavaScript's versions of splice and unshift start by writing past the end of the array when they need to make it bigger, and NSMutableArray doesn't go for that.
+static JSValueRef FJSReplaceObjectsInArray(JSContextRef ctx, JSObjectRef thisObject, BOOL isSplice, size_t argumentCount, const JSValueRef arguments[], JSValueRef *exception) {
+    
+    FJSRuntime *runtime   = [FJSRuntime runtimeInContext:ctx];
+    FJSValue *arrayValue  = [FJSValue valueWithJSValueRef:thisObject inRuntime:runtime];
+    NSMutableArray *array = [arrayValue isInstance] && ![arrayValue isJSNative] ? [arrayValue instance] : nil;
+    
+    if (![array isKindOfClass:[NSMutableArray class]]) {
+        FJSSetJSException(ctx, exception, @"This needs to be called on an NSMutableArray");
+        return JSValueMakeUndefined(ctx);
+    }
+    
+    @try {
+        
+        size_t firstItem = isSplice ? 2 : 0;
+        NSMutableArray *items = [NSMutableArray array];
+        for (size_t i = firstItem; i < argumentCount; i++) {
+            id item = [[FJSValue valueWithJSValueRef:arguments[i] inRuntime:runtime] toObjectForStorage];
+            if (!item) {
+                FJSSetJSException(ctx, exception, @"null and undefined can't be put in an NSMutableArray. Try using NSNull.null()");
+                return JSValueMakeUndefined(ctx);
+            }
+            [items addObject:item];
+        }
+        
+        // Converting the arguments can run scripts, so don't look at the array until that's done.
+        double startArg    = isSplice && argumentCount > 0 ? JSValueToNumber(ctx, arguments[0], exception) : 0;
+        double deleteArg   = isSplice && argumentCount > 1 ? JSValueToNumber(ctx, arguments[1], exception) : 0;
+        if (exception && *exception) {
+            return JSValueMakeUndefined(ctx);
+        }
+        
+        double count = [array count];
+        startArg     = FJSIsNaN(startArg) ? 0 : trunc(startArg);
+        startArg     = startArg < 0 ? MAX(count + startArg, 0) : MIN(startArg, count);
+        deleteArg    = FJSIsNaN(deleteArg) ? 0 : trunc(deleteArg);
+        if (isSplice && argumentCount == 1) {
+            deleteArg = count;
+        }
+        deleteArg    = MIN(MAX(deleteArg, 0), count - startArg);
+        
+        NSRange range    = NSMakeRange(startArg, deleteArg);
+        NSArray *removed = [array subarrayWithRange:range];
+        [array replaceObjectsInRange:range withObjectsFromArray:items];
+        
+        if (!isSplice) {
+            return JSValueMakeNumber(ctx, [array count]);
+        }
+        
+        JSObjectRef removedJSArray = JSObjectMakeArray(ctx, 0, NULL, exception);
+        unsigned int idx = 0;
+        for (id object in removed) {
+            JSValueRef jsValue = FJSNativeObjectToJSValue(object, ctx);
+            if (!jsValue) {
+                jsValue = [[FJSValue valueWithInstance:(__bridge CFTypeRef)object inRuntime:runtime] JSValueRef];
+            }
+            JSObjectSetPropertyAtIndex(ctx, removedJSArray, idx++, jsValue, exception);
+        }
+        
+        return removedJSArray;
+    }
+    @catch (NSException *e) {
+        FJSSetJSExceptionFromNSException(ctx, exception, e);
+        return JSValueMakeUndefined(ctx);
+    }
+}
+
+static JSValueRef FJSArraySplice(JSContextRef ctx, JSObjectRef function, JSObjectRef thisObject, size_t argumentCount, const JSValueRef arguments[], JSValueRef *exception) {
+    return FJSReplaceObjectsInArray(ctx, thisObject, YES, argumentCount, arguments, exception);
+}
+
+static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObjectRef thisObject, size_t argumentCount, const JSValueRef arguments[], JSValueRef *exception) {
+    return FJSReplaceObjectsInArray(ctx, thisObject, NO, argumentCount, arguments, exception);
+}
+
 - (JSValueRef)getProperty:(NSString*)propertyName inObject:(FJSValue*)valueFromJSObject exception:(JSValueRef *)exception {
     FJSTrace(@"%s:%d", __FUNCTION__, __LINE__);
     
@@ -446,7 +521,7 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
         if ([objectUnwrapped respondsToSelector:@selector(FJSValueForKeyedSubscript:inRuntime:)]) {
             FJSValue *v = [objectUnwrapped FJSValueForKeyedSubscript:propertyName inRuntime:self];
             if (v) {
-                return [v JSValueRef];
+                return [[v valueForUseInRuntime:self] JSValueRef];
             }
         }
         
@@ -480,6 +555,13 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
                 FMAssert(NO); // What else are we tryign to conver to a primative?
             }
         }*/
+        
+        if ([objectUnwrapped isKindOfClass:[NSMutableArray class]] && ([propertyName isEqualToString:@"splice"] || [propertyName isEqualToString:@"unshift"])) {
+            JSStringRef name = JSStringCreateWithCFString((__bridge CFStringRef)propertyName);
+            JSObjectRef f = JSObjectMakeFunctionWithCallback([self contextRef], name, [propertyName isEqualToString:@"splice"] ? &FJSArraySplice : &FJSArrayUnshift);
+            JSStringRelease(name);
+            return f;
+        }
         
         if ([objectUnwrapped isKindOfClass:[NSString class]] || [objectUnwrapped isKindOfClass:[NSArray class]]) {
             // special case bridging of NSString & NSArray w/ JS functions
@@ -681,12 +763,12 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
             }
             
             if ([[valueFromJSObject instance] respondsToSelector:@selector(setObject:forKeyedSubscript:)]) {
-                [[valueFromJSObject instance] setObject:[arg toObject] forKeyedSubscript:propertyName];
+                [[valueFromJSObject instance] setObject:[arg toObjectForStorage] forKeyedSubscript:propertyName];
                 return YES;
             }
             
             if (FJSStringIsNumber(propertyName) && [[valueFromJSObject instance] respondsToSelector:@selector(setObject:atIndexedSubscript:)]) {
-                [[valueFromJSObject instance] setObject:[arg toObject] atIndexedSubscript:[propertyName integerValue]];
+                [[valueFromJSObject instance] setObject:[arg toObjectForStorage] atIndexedSubscript:[propertyName integerValue]];
                 return YES;
             }
         }
@@ -716,7 +798,7 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
         }
         
         NSError *outErr;
-        id obj = [arg toObject];
+        id obj = [arg toObjectForStorage];
         if ([[valueFromJSObject instance] validateValue:&obj forKey:propertyName error:&outErr]) {
             @try {
                 [[valueFromJSObject instance] setValue:obj forKey:propertyName];
@@ -739,13 +821,10 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
 
 - (JSValueRef)invokeFunction:(FJSValue*)function onObject:(FJSValue*)object withArguments:(NSArray*)args exception:(JSValueRef *)exception {
     
-    BOOL needsToPushRuntime = ![FJSRuntime currentRuntime];
+    // There might be another runtime which is current, if something it called looked up a property of ours and that property has a getter.
+    BOOL needsToPushRuntime = [FJSRuntime currentRuntime] != self;
     if (needsToPushRuntime) {
         [self pushAsCurrentFJS];
-    }
-    else if ([FJSRuntime currentRuntime] != self) {
-        // WTF is going on? Is one runtime calling into another? Oh wait- we've go tests set to multi-threaded. Yep, we can ocassionally crash here.
-        assert(NO);
     }
     
     
@@ -761,14 +840,15 @@ static JSValueRef FJSArraySymbolIteratorFactory(JSContextRef ctx, JSObjectRef fu
     FMAssert(ret);
     FMAssert([ret isKindOfClass:[FJSValue class]]);
     
-    JSValueRef returnRef;
-    
     if ([ret isInstance] && [[ret instance] isKindOfClass:[FJSValue class]]) {
-        returnRef = [[ret instance] JSValueRef];
+        ret = [ret instance];
     }
-    else {
-        returnRef = [ret JSValueRef];
+    
+    if ([ret runtime] != self) {
+        ret = [ret valueForUseInRuntime:self];
     }
+    
+    JSValueRef returnRef = [ret JSValueRef];
     
     FMAssert(returnRef);
     

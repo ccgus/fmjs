@@ -54,6 +54,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable instancetype)valueWithNewObjectInRuntime:(FJSRuntime*)runtime;
 + (nullable instancetype)valueWithSerializedJSFunction:(NSString*)function inRuntime:(FJSRuntime*)runtime;
 + (instancetype)valueWithEmptyStructForSymbol:(FJSSymbol*)sym inRuntime:(FJSRuntime*)runtime;
+- (FJSValue*)valueForUseInRuntime:(FJSRuntime*)runtime;
+- (nullable id)toObjectForStorage;
 + (nullable instancetype)valueWithPointer:(void*)p ofType:(char)type inRuntime:(FJSRuntime*)runtime;
 
 + (void)setCaptureJSValueInstancesForDebugging:(BOOL)b;

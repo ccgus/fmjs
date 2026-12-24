@@ -25,6 +25,7 @@
 @property (strong) FJSSymbol *currentMethod;
 @property (strong) FJSSymbol *currentCFType;
 @property (assign) NSInteger methodTypeDepth; // Greater than 1 when we're in the arguments of a block or function pointer.
+@property (assign) NSInteger functionTypeDepth;
 @property (strong) NSMutableDictionary *symbols;
 @property (strong) NSMutableDictionary *cfTypeToSymbolLUT;
 @property (strong) NSArray *symNames;
@@ -208,6 +209,7 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     }
     else if ([elementName isEqualToString:@"function"]) {
         _currentFunction = sym;
+        _functionTypeDepth = 0;
     }
     else if ([elementName isEqualToString:@"class"]) {
         
@@ -223,9 +225,13 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
         _currentMethod = sym;
         _methodTypeDepth = 0;
         NSString *s = [attributeDict objectForKey:@"selector"];
-        assert(s);
         if (s) {
             [sym setSelector:NSSelectorFromString(s)];
+        }
+        else {
+            NSLog(@"There's a method in the bridgesupport for %@ without a selector", [_currentClass name]);
+            sym = nil;
+            _currentMethod = nil;
         }
     }
     else if ([elementName isEqualToString:@"cftype"]) {
@@ -267,7 +273,14 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
         }
     }
     
-    if (_currentFunction && [elementName isEqualToString:@"arg"]) {
+    // Arguments which are blocks or function pointers have their own <arg>s and <retval>s inside of them. Those don't belong to the function.
+    BOOL isFunctionType = _currentFunction && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"]);
+    if (isFunctionType) {
+        _functionTypeDepth++;
+        isFunctionType = _functionTypeDepth == 1;
+    }
+    
+    if (isFunctionType && [elementName isEqualToString:@"arg"]) {
         
         // Bookmark: 98335485-e79d-4ad3-b2d1-91a4c4c56da1
         FJSSymbol *cfSym = [_cfTypeToSymbolLUT objectForKey:type];
@@ -282,7 +295,11 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
             [_currentFunction addArgument:sym];
         }
     }
-    else if (_currentFunction && [elementName isEqualToString:@"retval"]) {
+    else if (isFunctionType && [elementName isEqualToString:@"retval"]) {
+        
+        if (!type) {
+            [sym setRuntimeType:@"v"]; // We don't know what it is, so we can't do anything with it.
+        }
         
         // Bookmark: 98335485-e79d-4ad3-b2d1-91a4c4c56da1
         FJSSymbol *cfSym = [_cfTypeToSymbolLUT objectForKey:type];
@@ -301,16 +318,12 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     }
     else if (_currentClass && [elementName isEqualToString:@"method"]) {
         
-        assert(_currentMethod);
-        
         if ([[attributeDict objectForKey:@"class_method"] boolValue]) {
-            FMAssert(sym);
             if (sym) {
                 [_currentClass addClassMethod:sym];
             }
         }
         else {
-            FMAssert(sym);
             if (sym) {
                 [_currentClass addInstanceMethod:sym];
             }
@@ -336,6 +349,9 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     }
     else if (_currentMethod && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
         _methodTypeDepth--;
+    }
+    else if (_currentFunction && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
+        _functionTypeDepth--;
     }
     else if ([elementName isEqualToString:@"cftype"]) {
         _currentCFType = nil;

@@ -267,6 +267,24 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     return value;
 }
 
+// A JSValueRef is only good in the runtime it came from, and using it in another one is a great way to crash. But what's inside of it can be shared.
+- (FJSValue*)valueForUseInRuntime:(FJSRuntime*)runtime {
+    
+    if (_runtime == runtime) {
+        return self;
+    }
+    
+    if ([self isStruct]) {
+        FJSValue *copy = [FJSValue valueWithEmptyStructForSymbol:_symbol inRuntime:runtime];
+        void *storage  = [copy objectStorage];
+        memcpy(storage, [self objectStorage], copy->_madePointerMemorySize);
+        return copy;
+    }
+    
+    id object = [self toObject];
+    return object ? [FJSValue valueWithInstance:(__bridge CFTypeRef)object inRuntime:runtime] : [FJSValue valueWithNullInRuntime:runtime];
+}
+
 + (instancetype)valueWithBlock:(CFTypeRef)block inRuntime:(FJSRuntime*)runtime {
     FMAssert(runtime);
     FJSValue *value = [[self alloc] init];
@@ -302,7 +320,9 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     }
     
     if ([(__bridge id)instance isKindOfClass:[FJSValue class]]) {
-        return (__bridge FJSValue*)instance; // Already wrapped.
+        // Already wrapped.
+        FJSValue *value = (__bridge FJSValue*)instance;
+        return runtime && [value runtime] != runtime ? [value valueForUseInRuntime:runtime] : value;
     }
 
 #ifdef FJSAssociateValuesForEquality
@@ -1090,6 +1110,12 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     return arrayRef;
 }
 
+// toObject for a struct is an NSValue with a pointer to our memory, which isn't going to be around for as long as whatever is holding on to it.
+// So use a string, which is also what happens when a struct is passed to something that wants an object.
+- (nullable id)toObjectForStorage {
+    return [self isStruct] ? [self structToString] : [self toObject];
+}
+
 - (nullable id)toObject {
     
     if (_isJSNative) {
@@ -1603,8 +1629,8 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         for (NSUInteger i=0; i<argumentsCount; i++) {
             FJSValue *v = [arguments objectAtIndex:i];
             
-            if (![v isKindOfClass:[FJSValue class]])  {
-                v = [FJSValue valueWithInstance:(__bridge CFTypeRef)(v) inRuntime:[self runtime]];
+            if (![v isKindOfClass:[FJSValue class]] || [v runtime] != runtime)  {
+                v = [FJSValue valueWithInstance:(__bridge CFTypeRef)(v) inRuntime:runtime];
             }
             
             jsArgumentsArray[i] = [v JSValueRef];

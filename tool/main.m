@@ -150,9 +150,10 @@ void FJSToolExecuteScriptWithArguments(NSString *script, NSString *path, NSArray
     }];
     
     if ([script length] >= 2 && [[script substringWithRange:NSMakeRange(0, 2)] isEqualToString:@"#!"]) {
-        // Ignore bash shebangs
-        NSRange lineRange = [script lineRangeForRange:NSMakeRange(0, 2)];
-        script = [script substringFromIndex:NSMaxRange(lineRange)];
+        // Ignore bash shebangs, but leave the newline there so that line numbers in exceptions match up with the file.
+        NSUInteger contentsEnd = 0;
+        [script getLineStart:nil end:nil contentsEnd:&contentsEnd forRange:NSMakeRange(0, 2)];
+        script = [script substringFromIndex:contentsEnd];
     }
     
     // We're going to fake Node's process package.

@@ -425,7 +425,7 @@ floydSteinberg(ta, 100, 100);";
     CFRelease(imageDestination);
     CGImageRelease(img);
     
-    system("open /tmp/foo.tiff");
+    //system("open /tmp/foo.tiff");
     
 }
 

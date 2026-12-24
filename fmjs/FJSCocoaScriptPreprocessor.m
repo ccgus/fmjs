@@ -11,62 +11,352 @@
 
 @implementation FJSCocoaScriptPreprocessor
 
-+ (NSString*)processMultilineStrings:(NSString*)sourceString {
+// Strings, templates, regular expressions, and comments can have just about anything in them, including things that look like Objective-C.
+// So before looking for any of that, the literals are swapped out for a string with a number in it, and put back when we're done.
+#define FJSLiteralMarker 0xE000 // From the private use area, which isn't something that can be in a script outside of a literal.
+
+static BOOL FJSIsIdentifierCharacter(unichar c) {
+    return c == '_' || c == '$' || c > 127 || isalnum(c);
+}
+
+static BOOL FJSIsNewline(unichar c) {
+    return c == '\n' || c == '\r';
+}
+
+// These two return where the literal which starts at idx ends, or NSNotFound if it doesn't.
+static NSUInteger FJSEndOfString(const unichar *chars, NSUInteger length, NSUInteger idx) {
     
-    NSString *tok = @"\"\"\"";
+    unichar quote = chars[idx++];
     
-    NSScanner *scanner = [NSScanner scannerWithString:sourceString];
-    
-    // we don't want to skip any whitespace at the front, so we give it an empty character set.
-    [scanner setCharactersToBeSkipped:[NSCharacterSet characterSetWithCharactersInString:@""]];
-    
-    NSMutableString *ret = [NSMutableString string];
-    
-    while (![scanner isAtEnd]) {
-        
-        NSString *into = nil;
-        NSString *quot = nil;
-        
-        if ([scanner scanUpToString:tok intoString:&into]) {
-            [ret appendString:into];
+    while (idx < length) {
+        if (chars[idx] == '\\') {
+            idx += (idx + 2 < length && chars[idx + 1] == '\r' && chars[idx + 2] == '\n') ? 3 : 2;
+            continue;
         }
         
-        if ([scanner scanString:tok intoString:nil]) {
-            if ([scanner scanString:tok intoString:nil]) {
-                [ret appendString:@"\"\""]; // An empty string is still a string.
-                continue;
-            }
-            else if ([scanner scanUpToString:tok intoString:&quot] && [scanner scanString:tok intoString: nil]) {
-                
-                quot = [quot stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
-                quot = [quot stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
-                
-                [ret appendString:@"\""];
-                
-                NSArray *lines = [quot componentsSeparatedByString:@"\n"];
-                NSUInteger i = 0;
-                while (i < [lines count] - 1) {
-                    NSString *line = [lines objectAtIndex:i];
-                    line = [line stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-                    [ret appendFormat:@"%@\\n", line];
-                    i++;
-                }
-                
-                NSString *line = [lines objectAtIndex:i];
-                line = [line stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-                [ret appendFormat:@"%@\"", line];
-            }
-            else {
-                // There's no end to it. Put it back, so that it's a syntax error.
-                [ret appendString:tok];
-                if (quot) {
-                    [ret appendString:quot];
-                }
+        if (chars[idx] == quote) {
+            return idx + 1;
+        }
+        
+        if (FJSIsNewline(chars[idx])) {
+            break;
+        }
+        
+        idx++;
+    }
+    
+    return NSNotFound;
+}
+
+static NSUInteger FJSEndOfRegularExpression(const unichar *chars, NSUInteger length, NSUInteger idx) {
+    
+    BOOL inCharacterClass = NO;
+    idx++;
+    
+    while (idx < length && !FJSIsNewline(chars[idx])) {
+        
+        if (chars[idx] == '\\') {
+            idx++;
+            if (idx < length && FJSIsNewline(chars[idx])) {
+                break;
             }
         }
+        else if (chars[idx] == '[') {
+            inCharacterClass = YES;
+        }
+        else if (chars[idx] == ']') {
+            inCharacterClass = NO;
+        }
+        else if (chars[idx] == '/' && !inCharacterClass) {
+            idx++;
+            while (idx < length && FJSIsIdentifierCharacter(chars[idx])) { // The flags.
+                idx++;
+            }
+            return idx;
+        }
+        
+        idx++;
+    }
+    
+    return NSNotFound;
+}
+
++ (NSString*)placeholderForLiteral:(NSString*)literal inLiterals:(NSMutableArray<NSString*> *)literals {
+    [literals addObject:literal];
+    return [NSString stringWithFormat:@"\"%C%lu%C\"", (unichar)FJSLiteralMarker, (unsigned long)[literals count] - 1, (unichar)FJSLiteralMarker];
+}
+
++ (NSString*)restoreLiterals:(NSArray<NSString*> *)literals inString:(NSString*)sourceString {
+    
+    NSString *start           = [NSString stringWithFormat:@"\"%C", (unichar)FJSLiteralMarker];
+    NSString *end             = [NSString stringWithFormat:@"%C\"", (unichar)FJSLiteralMarker];
+    NSMutableString *ret      = [NSMutableString string];
+    NSArray<NSString*> *parts = [sourceString componentsSeparatedByString:start];
+    
+    [ret appendString:[parts firstObject]];
+    
+    for (NSUInteger i = 1; i < [parts count]; i++) {
+        
+        NSString *part     = parts[i];
+        NSRange endRange   = [part rangeOfString:end options:NSLiteralSearch];
+        NSUInteger literal = endRange.location == NSNotFound ? NSNotFound : (NSUInteger)[[part substringToIndex:endRange.location] integerValue];
+        
+        if (literal >= [literals count]) { // Not one of ours.
+            [ret appendString:start];
+            [ret appendString:part];
+            continue;
+        }
+        
+        [ret appendString:literals[literal]];
+        [ret appendString:[part substringFromIndex:NSMaxRange(endRange)]];
     }
     
     return ret;
+}
+
+// """This is a "multiline" string"""
++ (NSString*)javaScriptStringFromMultilineString:(NSString*)contents {
+    
+    NSMutableString *ret = [NSMutableString stringWithString:@"\""];
+    NSUInteger length    = [contents length];
+    
+    for (NSUInteger i = 0; i < length; i++) {
+        
+        unichar c      = [contents characterAtIndex:i];
+        BOOL isEscaped = c == '\\' && i + 1 < length;
+        
+        if (isEscaped && !FJSIsNewline([contents characterAtIndex:i + 1])) {
+            [ret appendString:[contents substringWithRange:NSMakeRange(i, 2)]];
+            i++;
+        }
+        else if (isEscaped) {
+            // A backslash at the end of the line means that the line isn't really over.
+            i++;
+            if ([contents characterAtIndex:i] == '\r' && i + 1 < length && [contents characterAtIndex:i + 1] == '\n') {
+                i++;
+            }
+        }
+        else if (FJSIsNewline(c)) {
+            [ret appendString:@"\\n"];
+            if (c == '\r' && i + 1 < length && [contents characterAtIndex:i + 1] == '\n') {
+                i++;
+            }
+        }
+        else if (c == '"') {
+            [ret appendString:@"\\\""];
+        }
+        else {
+            [ret appendString:[contents substringWithRange:NSMakeRange(i, 1)]];
+        }
+    }
+    
+    [ret appendString:@"\""];
+    
+    return ret;
+}
+
+// idx is at the opening `, and is moved past the closing one. Returns nil if there isn't a closing one.
++ (NSString*)processTemplateInCharacters:(const unichar *)chars length:(NSUInteger)length index:(NSUInteger*)idx {
+    
+    NSMutableString *ret = [NSMutableString stringWithString:@"`"];
+    NSUInteger i         = *idx + 1;
+    NSUInteger textStart = i;
+    
+    while (i < length) {
+        
+        if (chars[i] == '\\') {
+            i += 2;
+        }
+        else if (chars[i] == '`') {
+            [ret appendString:[NSString stringWithCharacters:chars + textStart length:i + 1 - textStart]];
+            *idx = i + 1;
+            return ret;
+        }
+        else if (chars[i] == '$' && i + 1 < length && chars[i + 1] == '{') {
+            
+            i += 2;
+            [ret appendString:[NSString stringWithCharacters:chars + textStart length:i - textStart]];
+            
+            // This is code again.
+            NSMutableArray *literals = [NSMutableArray array];
+            NSString *code = [self replaceLiteralsInCharacters:chars length:length index:&i isInTemplate:YES literals:literals];
+            code = [self preprocessForObjCMessagesToJS:[self preprocessForObjCStrings:code]];
+            [ret appendString:[self restoreLiterals:literals inString:code]];
+            
+            textStart = i; // Which is at the }.
+        }
+        else {
+            i++;
+        }
+    }
+    
+    return nil;
+}
+
++ (NSString*)replaceLiteralsInCharacters:(const unichar *)chars length:(NSUInteger)length index:(NSUInteger*)idx isInTemplate:(BOOL)isInTemplate literals:(NSMutableArray<NSString*> *)literals {
+    
+    // A / after one of these is the start of a regular expression. After any other word, it's division.
+    static NSSet *wordsBeforeExpressions;
+    static NSSet *wordsBeforeParens;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        wordsBeforeExpressions = [NSSet setWithArray:@[@"return", @"typeof", @"instanceof", @"in", @"of", @"new", @"delete", @"void", @"throw", @"case", @"do", @"else", @"yield", @"await"]];
+        wordsBeforeParens      = [NSSet setWithArray:@[@"if", @"while", @"for", @"with"]];
+    });
+    
+    NSMutableString *ret                   = [NSMutableString string];
+    NSMutableArray<NSNumber*> *openParens  = [NSMutableArray array];
+    NSString *lastWord                     = nil; // Only set when it's the last thing we've seen.
+    BOOL slashIsDivision                   = NO;
+    BOOL lastWasDot                        = NO;
+    NSInteger braceDepth                   = 0;
+    NSUInteger i                           = *idx;
+    
+    while (i < length) {
+        
+        unichar c    = chars[i];
+        unichar next = i + 1 < length ? chars[i + 1] : 0;
+        
+        if (c == '/' && next == '/') {
+            while (i < length && !FJSIsNewline(chars[i])) {
+                i++;
+            }
+            continue;
+        }
+        
+        if (c == '/' && next == '*') {
+            
+            NSUInteger end = i + 2;
+            while (end + 1 < length && !(chars[end] == '*' && chars[end + 1] == '/')) {
+                end++;
+            }
+            
+            if (end + 1 < length) {
+                // Keep the newlines, so that line numbers in exceptions are right.
+                BOOL hasNewline = NO;
+                for (; i < end; i++) {
+                    if (FJSIsNewline(chars[i])) {
+                        [ret appendFormat:@"%C", chars[i]];
+                        hasNewline = YES;
+                    }
+                }
+                
+                if (!hasNewline) {
+                    [ret appendString:@" "];
+                }
+                
+                i = end + 2;
+                continue;
+            }
+        }
+        
+        NSString *literal = nil;
+        
+        if (c == '"' && next == '"' && i + 2 < length && chars[i + 2] == '"') {
+            
+            NSUInteger end = i + 3;
+            while (end + 2 < length && !(chars[end] == '"' && chars[end + 1] == '"' && chars[end + 2] == '"')) {
+                end++;
+            }
+            
+            if (end + 2 < length) {
+                literal = [self javaScriptStringFromMultilineString:[NSString stringWithCharacters:chars + i + 3 length:end - (i + 3)]];
+                i = end + 3;
+            }
+            else {
+                // There's no end to it. Leave it in, so that it's a syntax error.
+                [ret appendString:@"\"\"\""];
+                i += 3;
+                continue;
+            }
+        }
+        else if (c == '`') {
+            literal = [self processTemplateInCharacters:chars length:length index:&i];
+            if (!literal) {
+                // It goes on until the end of the script, which is a syntax error. There's nothing left to look for.
+                [ret appendString:[NSString stringWithCharacters:chars + i length:length - i]];
+                i = length;
+                break;
+            }
+        }
+        else if (c == '"' || c == '\'' || (c == '/' && !slashIsDivision)) {
+            NSUInteger end = c == '/' ? FJSEndOfRegularExpression(chars, length, i) : FJSEndOfString(chars, length, i);
+            if (end != NSNotFound) {
+                literal = [NSString stringWithCharacters:chars + i length:end - i];
+                i = end;
+            }
+        }
+        
+        if (literal) {
+            [ret appendString:[self placeholderForLiteral:literal inLiterals:literals]];
+            slashIsDivision = YES;
+            lastWasDot = NO;
+            lastWord = nil;
+            continue;
+        }
+        
+        if (FJSIsIdentifierCharacter(c)) {
+            
+            NSUInteger start = i;
+            while (i < length && FJSIsIdentifierCharacter(chars[i])) {
+                i++;
+            }
+            
+            NSString *word = [NSString stringWithCharacters:chars + start length:i - start];
+            [ret appendString:word];
+            
+            lastWord = lastWasDot ? nil : word; // foo.return is just a property.
+            slashIsDivision = !lastWord || ![wordsBeforeExpressions containsObject:lastWord];
+            lastWasDot = NO;
+            continue;
+        }
+        
+        if (c == '}' && isInTemplate && braceDepth == 0) {
+            break;
+        }
+        
+        [ret appendFormat:@"%C", c];
+        i++;
+        
+        if (c == ' ' || c == '\t' || FJSIsNewline(c)) {
+            continue;
+        }
+        
+        if (c == '(') {
+            [openParens addObject:@(lastWord && [wordsBeforeParens containsObject:lastWord])];
+            slashIsDivision = NO;
+        }
+        else if (c == ')') {
+            slashIsDivision = ![[openParens lastObject] boolValue]; // if (x) /foo/.test(y)
+            [openParens removeLastObject];
+        }
+        else if ((c == '+' || c == '-') && next == c) {
+            // i++ / 2, or ++/foo/.lastIndex, which nobody is going to write.
+            [ret appendFormat:@"%C", c];
+            i++;
+        }
+        else {
+            braceDepth += c == '{' ? 1 : (c == '}' ? -1 : 0);
+            slashIsDivision = c == ']' || c == '}';
+        }
+        
+        lastWasDot = c == '.';
+        lastWord = nil;
+    }
+    
+    *idx = i;
+    
+    return ret;
+}
+
++ (NSString*)replaceLiteralsInString:(NSString*)sourceString literals:(NSMutableArray<NSString*> *)literals {
+    
+    NSUInteger length = [sourceString length];
+    NSMutableData *chars = [NSMutableData dataWithLength:length * sizeof(unichar)];
+    [sourceString getCharacters:[chars mutableBytes] range:NSMakeRange(0, length)];
+    
+    NSUInteger idx = 0;
+    return [self replaceLiteralsInCharacters:[chars bytes] length:length index:&idx isInTemplate:NO literals:literals];
 }
 
 + (NSString*)preprocessForObjCStrings:(NSString*)sourceString {
@@ -163,6 +453,7 @@
     
     [[tokenizer whitespaceState] setReportsWhitespaceTokens:YES];
     [[tokenizer commentState] setReportsCommentTokens:YES];
+    [[tokenizer wordState] setWordChars:NO from:'-' to:'-']; // It's subtraction to us.
     
     FJSTDToken *eof                    = [FJSTDToken EOFToken];
     FJSTDToken *tok                    = nil;
@@ -171,6 +462,19 @@
     
     NSMutableArray<FJSTDToken*> *tokens = [NSMutableArray array];
     while ((tok = [tokenizer nextToken]) != eof) {
+        
+        // The tokenizer doesn't know that identifiers can have _ and $ in them, and hands us _foo in two parts.
+        FJSTDToken *previous = [tokens lastObject];
+        BOOL isIdentifier    = [tok isWord] || [@[@"_", @"$"] containsObject:[tok stringValue]];
+        
+        if ([previous isWord] && (isIdentifier || [tok isNumber])) {
+            [tokens removeLastObject];
+            tok = [FJSTDToken tokenWithTokenType:FJSTDTokenTypeWord stringValue:[[previous stringValue] stringByAppendingString:[tok stringValue]] floatValue:0];
+        }
+        else if (isIdentifier && ![tok isWord]) {
+            tok = [FJSTDToken tokenWithTokenType:FJSTDTokenTypeWord stringValue:[tok stringValue] floatValue:0];
+        }
+        
         [tokens addObject:tok];
     }
     
@@ -253,6 +557,9 @@
     while ((tok = [tokenizer nextToken]) != eof) {
         
         if ([tok isSymbol] && [[tok stringValue] isEqualToString:@"@"]) {
+            if (lastWasAtSym) {
+                [buffer appendString:@"@"];
+            }
             lastWasAtSym = YES;
         }
         else {
@@ -338,9 +645,12 @@
     NSMutableArray *importedURLs = (base) ? [NSMutableArray arrayWithObject:base] : [NSMutableArray new];
     
     sourceString = [self processImports:sourceString withBaseURL:(NSURL*)base importedURLs:importedURLs];
-    sourceString = [self processMultilineStrings:sourceString];
+    
+    NSMutableArray<NSString*> *literals = [NSMutableArray array];
+    sourceString = [self replaceLiteralsInString:sourceString literals:literals];
     sourceString = [self preprocessForObjCStrings:sourceString];
     sourceString = [self preprocessForObjCMessagesToJS:sourceString];
+    sourceString = [self restoreLiterals:literals inString:sourceString];
     
     return sourceString;
 }
@@ -402,6 +712,42 @@
     
 }
 
+// [foo bar] and [foo bar:5] are messages. [foo], [foo()], [new Foo()], [a ? b : c], and [a in b] are arrays, or something inside of an array or object.
+- (BOOL)isMessage {
+    
+    static NSSet *notReceivers;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        notReceivers = [NSSet setWithArray:@[@"new", @"typeof", @"void", @"delete", @"await", @"yield", @"async", @"function", @"class"]];
+    });
+    
+    id receiver = [_args firstObject];
+    
+    if (![receiver isKindOfClass:[FJSTPSymbolGroup class]] && (![receiver isWord] || [notReceivers containsObject:[receiver stringValue]])) {
+        return NO;
+    }
+    
+    // Skip over the whitespace, and see what the first two things after the receiver are.
+    NSMutableArray *next = [NSMutableArray array];
+    for (NSUInteger i = 1; i < [_args count] && [next count] < 2; i++) {
+        id arg = [_args objectAtIndex:i];
+        if (![arg isKindOfClass:[FJSTDToken class]] || ![arg isWhitespace]) {
+            [next addObject:arg];
+        }
+    }
+    
+    FJSTDToken *selector = [next firstObject];
+    if (![selector isKindOfClass:[FJSTDToken class]] || ![selector isWord]) {
+        return NO;
+    }
+    
+    if ([@[@"in", @"instanceof"] containsObject:[selector stringValue]] && [next count] > 1) {
+        return [[next lastObject] isKindOfClass:[FJSTDToken class]] && [[[next lastObject] stringValue] isEqualToString:@":"];
+    }
+    
+    return YES;
+}
+
 - (NSString*)description {
     
     NSUInteger argsCount = [_args count];
@@ -414,11 +760,8 @@
         return [NSString stringWithFormat:@"Bad FJSTPSymbolGroup! %@", _args];
     }
     
-    BOOL firstArgIsWord         = [_args count] && ([[_args objectAtIndex:0] isKindOfClass:[FJSTDToken class]] && [[_args objectAtIndex:0] isWord]);
-    BOOL firstArgIsSymbolGroup  = [_args count] && [[_args objectAtIndex:0] isKindOfClass:[FJSTPSymbolGroup class]];
-    
-    // objc messages start with a word.  So, if it isn't- then let's just fling things back the way they were.
-    if (!firstArgIsWord && !firstArgIsSymbolGroup) {
+    // If it isn't an objc message, then let's just fling things back the way they were.
+    if (![self isMessage]) {
         return [NSString stringWithFormat:@"[%@]", [_args componentsJoinedByString:@""]];
     }
     
@@ -428,7 +771,10 @@
     NSMutableArray *methodArgs  = [NSMutableArray array];
     NSString *target            = [_args objectAtIndex:0];
     NSString *lastWord          = nil;
+    NSString *lastArg           = nil;
     BOOL hadSymbolAsArg         = NO;
+    NSInteger braceDepth        = 0;
+    NSInteger openTernaries     = 0;
     NSUInteger idx = 1;
     
     while (idx < argsCount) {
@@ -454,12 +800,36 @@
         
         
         
-        if ([@":" isEqualToString:value]) {
+        // The colons in {a:1} and a ? b : c aren't part of the selector. And the question marks in a?.b and a ?? b don't have a colon.
+        BOOL isSelectorColon = [@":" isEqualToString:value] && braceDepth <= 0 && openTernaries <= 0;
+        
+        if ([@"{" isEqualToString:value]) {
+            braceDepth++;
+        }
+        else if ([@"}" isEqualToString:value]) {
+            braceDepth--;
+        }
+        else if (braceDepth <= 0 && [@"?" isEqualToString:value]) {
+            NSString *following = idx < argsCount ? [[_args objectAtIndex:idx] description] : @"";
+            if (![lastArg isEqualToString:@"?"] && ![following isEqualToString:@"?"] && ![following isEqualToString:@"."]) {
+                openTernaries++;
+            }
+        }
+        else if (braceDepth <= 0 && [@":" isEqualToString:value] && openTernaries > 0) {
+            openTernaries--;
+        }
+        
+        if (isSelectorColon) {
+            
+            // There might be some space between the end of the selector and the colon.
+            while ([currentArgs count] && ![[[currentArgs lastObject] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] length]) {
+                [currentArgs removeLastObject];
+            }
             
             [currentArgs removeLastObject];
             
             if ([currentArgs count]) {
-                [methodArgs addObject:[currentArgs componentsJoinedByString:@" "]];
+                [methodArgs addObject:[currentArgs componentsJoinedByString:@""]];
                 [currentArgs removeAllObjects];
             }
             
@@ -470,7 +840,8 @@
             [currentArgs addObject:[value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]];
         }
         
-        lastWord = value;
+        lastArg  = value;
+        lastWord = isSelectorColon ? nil : value;
     }
     
     

@@ -139,6 +139,9 @@ typedef struct FJSConversionParent {
 // Way more than anyone needs, and not so much that we (or whoever calls -description on the result) run out of stack.
 #define FJSMaximumConversionDepth 1000
 
+// new Array(4294967295) is fine in JavaScript since nothing is allocated for it, but NSArray traps when it's asked to make room for that many.
+#define FJSMaximumConversionLength (1 << 28)
+
 static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typeEncoding, JSContextRef context, const FJSConversionParent *parent);
 
 static BOOL FJSIsBeingConverted(JSValueRef jsValue, const FJSConversionParent *parent) {
@@ -150,6 +153,21 @@ static BOOL FJSIsBeingConverted(JSValueRef jsValue, const FJSConversionParent *p
     }
     
     return NO;
+}
+
+// A Proxy can throw when it's asked for its keys, but JSObjectCopyPropertyNames doesn't have a way to tell us that. The exception is left
+// pending, and then things like JSValueToObject return NULL. Calling anything which takes an exception will hand it over and clear it out.
+JSPropertyNameArrayRef FJSCopyPropertyNames(JSContextRef context, JSObjectRef object, JSValueRef *exception) {
+    
+    JSValueRef pendingException = NULL;
+    JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(context, object);
+    JSValueToNumber(context, JSValueMakeNumber(context, 0), &pendingException);
+    
+    if (exception) {
+        *exception = pendingException;
+    }
+    
+    return names;
 }
 
 static NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef ctx, const FJSConversionParent *parent) {
@@ -165,7 +183,12 @@ static NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef 
         return nil;
     }
     
-    NSMutableArray *array = [NSMutableArray arrayWithCapacity:length];
+    if (length > FJSMaximumConversionLength) {
+        NSLog(@"Not converting an array with a length of %lu", (unsigned long)length);
+        return nil;
+    }
+    
+    NSMutableArray *array = [NSMutableArray array];
     
     for (NSUInteger i=0; i<length; i++) {
         id obj = nil;
@@ -194,11 +217,16 @@ static NSArray *FJSNativeArrayFromJSObject(JSObjectRef arrayValue, JSContextRef 
 static NSDictionary *FJSNativeDictionaryFromJSObject(JSObjectRef jsObject, JSContextRef context, const FJSConversionParent *parent) {
     
     FJSConversionParent current = { jsObject, parent, parent ? parent->depth + 1 : 0 };
-    JSPropertyNameArrayRef names = JSObjectCopyPropertyNames(context, jsObject);
+    JSValueRef exception = NULL;
+    JSPropertyNameArrayRef names = FJSCopyPropertyNames(context, jsObject, &exception);
     NSUInteger length = JSPropertyNameArrayGetCount(names);
     
+    if (exception != NULL) {
+        JSPropertyNameArrayRelease(names);
+        return nil;
+    }
+    
     NSMutableDictionary *dictionary = [NSMutableDictionary dictionaryWithCapacity:length];
-    JSValueRef exception = NULL;
     
     for (NSUInteger i=0; i<length; i++) {
         id obj = nil;
@@ -279,6 +307,9 @@ static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typ
             
             JSObjectRef jsObject = JSValueToObject(context, jsValue, NULL);
             
+            if (!jsObject) {
+                return nil;
+            }
             
             if (JSObjectGetPrivate(jsObject)) {
                 FMAssert([(__bridge FJSValue *)JSObjectGetPrivate(jsObject) isKindOfClass:[FJSValue class]]);
@@ -307,13 +338,6 @@ static id FJSNativeObjectFromJSValueWithParent(JSValueRef jsValue, NSString *typ
             BOOL isFunction = JSObjectIsFunction(context, jsObject);
             
             if (isFunction) {
-                
-                if ([typeEncoding hasPrefix:@"@?"]) {
-                    debug(@"Oh crap, it's a block.");
-                    FMAssert(NO);
-                    return nil;
-                }
-                
                 
                 JSStringRef resultStringJS = JSValueToStringCopy(context, jsValue, NULL);
                 if (!resultStringJS) { // Someone gave it a toString which throws.

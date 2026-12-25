@@ -3511,6 +3511,115 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     [runtime shutdown];
 }
 
+- (void)testJavaScriptFunctionAsBlock {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    __block NSException *caught = nil;
+    [runtime setExceptionHandler:^(FJSRuntime *rt, NSException *exception) {
+        caught = exception;
+    }];
+    
+    // There isn't a way to do this yet, but it shouldn't assert or send along a null block, which NSPredicate crashes on.
+    [runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { return true; }).evaluateWithObject(2);"];
+    XCTAssert(caught);
+    
+    caught = nil;
+    [runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { return true; });"];
+    XCTAssert([[caught reason] containsString:@"block"], @"%@", caught);
+    
+    // Real blocks are fine, and so is null when it's allowed.
+    caught = nil;
+    __block NSInteger callCount = 0;
+    runtime[@"b"] = ^{ callCount++; };
+    [runtime evaluateScript:@"var o = NSBlockOperation.blockOperationWithBlock(b); o.setCompletionBlock(null); o.start(); o = null;"];
+    XCTAssertNil(caught);
+    XCTAssert(callCount == 1);
+    
+    [runtime shutdown];
+}
+
+- (void)testConvertingProxyWhichThrows {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    __block NSInteger exceptionCount = 0;
+    [runtime setExceptionHandler:^(FJSRuntime *rt, NSException *exception) {
+        exceptionCount++;
+    }];
+    
+    FJSValue *v = [runtime evaluateScript:@"new Proxy({}, { ownKeys() { throw 1; } })"];
+    XCTAssertNil([v toObject]);
+    XCTAssertNil([v toObject]); // The first exception used to still be around, which made this one crash.
+    XCTAssert([[v propertyNames] count] == 0);
+    
+    // And it would be blamed on whatever was evaluated next.
+    XCTAssert([[runtime evaluateScript:@"1 + 1"] toInt] == 2);
+    XCTAssert(exceptionCount == 0);
+    
+    [runtime evaluateScript:@"throw new Proxy({}, { ownKeys() { throw 1; } })"];
+    XCTAssert(exceptionCount == 1);
+    XCTAssert([[runtime evaluateScript:@"1 + 1"] toInt] == 2);
+    XCTAssert(exceptionCount == 1);
+    
+    [runtime shutdown];
+}
+
+- (void)testConvertingHugeSparseArray {
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    XCTAssertNil([[runtime evaluateScript:@"new Array(4294967295)"] toObject]);
+    XCTAssertEqualObjects([[runtime evaluateScript:@"[1, , 'a']"] toObject], (@[@1, [NSNull null], @"a"]));
+    
+    [runtime shutdown];
+}
+
+- (void)testSuite {
+    
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.db", [[NSUUID UUID] UUIDString]]];
+    
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    __block NSException *caught = nil;
+    [runtime setExceptionHandler:^(FJSRuntime *rt, NSException *exception) {
+        caught = exception;
+    }];
+    
+    runtime[@"path"] = path;
+    [runtime evaluateScript:@"var R = FJSSuite.rootWithPath(path); R.x = 1; var t = R.makeTable('t'); t.makeTable('u').z = 9;"];
+    XCTAssertNil(caught);
+    
+    // SQLite doesn't have a NaN, and hands back nil for empty data.
+    [runtime evaluateScript:@"R.n = NaN; R.d = NSData.data();"];
+    XCTAssert(isnan([[runtime evaluateScript:@"R.n"] toDouble]));
+    XCTAssertEqualObjects([[runtime evaluateScript:@"R.d"] toObject], [NSData data]);
+    XCTAssertNil(caught);
+    
+    // Sub tables of sub tables need to know who they are.
+    [runtime evaluateScript:@"t.subTables()[0].z = 10;"];
+    XCTAssert([[runtime evaluateScript:@"t.u.z"] toInt] == 10);
+    XCTAssertNil(caught);
+    
+    // These used to abort.
+    [runtime evaluateScript:@"R.r = R;"];
+    XCTAssert(caught);
+    
+    caught = nil;
+    [runtime evaluateScript:@"R.subTableWithName('missing').y = 5;"];
+    XCTAssert(caught);
+    
+    caught = nil;
+    XCTAssert([[runtime evaluateScript:@"R.x"] toInt] == 1);
+    XCTAssertNil(caught);
+    
+    [runtime evaluateScript:@"R = null; t = null;"]; // Globals can stick around for a bit after shutdown, and then checkForValueLeaks complains.
+    
+    [runtime shutdown];
+    
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+}
+
 - (void)testMutableArraySplice {
     
     NSMutableArray *exceptions = [NSMutableArray array];

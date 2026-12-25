@@ -1684,7 +1684,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
     
     NSMutableArray *ar = [NSMutableArray array];
     
-    JSPropertyNameArrayRef a = JSObjectCopyPropertyNames([_runtime contextRef], [self JSObjectRef]);
+    JSPropertyNameArrayRef a = FJSCopyPropertyNames([_runtime contextRef], [self JSObjectRef], NULL);
     size_t ct = JSPropertyNameArrayGetCount(a);
     for (size_t i = 0; i < ct; i++) {
         JSStringRef sr = JSPropertyNameArrayGetNameAtIndex(a, i);

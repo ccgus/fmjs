@@ -274,8 +274,13 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got a JavaScript value when %@ was needed.", idx, [argSymbol runtimeType]];
         }
         
-        if ([[argSymbol runtimeType] hasPrefix:@"@?"] && ![v isBlock] && ![v isNull] && ![v isUndefined] && ![v isJSFunction] && !([v isInstance] && ![v isJSNative] && ![v instance])) {
-            // Whoever gets this is going to call it. (JavaScript functions aren't blocks either. FJSNativeObjectFromJSValue deals with those.)
+        if ([[argSymbol runtimeType] hasPrefix:@"@?"] && [v isJSFunction]) {
+            // We used to send along NULL, and most things which take a block crash when they try and call that.
+            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A block was needed, and JavaScript functions can't be used as blocks.", idx];
+        }
+        
+        if ([[argSymbol runtimeType] hasPrefix:@"@?"] && ![v isBlock] && ![v isNull] && ![v isUndefined] && !([v isInstance] && ![v isJSNative] && ![v instance])) {
+            // Whoever gets this is going to call it.
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A block was needed.", idx];
         }
         

@@ -27,6 +27,8 @@ id FJSNativeObjectFromJSValue(JSValueRef jsValue, NSString *typeEncoding, JSCont
 JSValueRef FJSNativeObjectToJSValue(id o, JSContextRef context);
 JSValueRef FJSNativeObjectToJSValueOfType(id o, JSContextRef context, JSType type);
 
+JSPropertyNameArrayRef FJSCopyPropertyNames(JSContextRef context, JSObjectRef object, JSValueRef *exception);
+
 NSString *FJSNameForJSType(JSType type);
 
 BOOL FJSGetAlignmentOfTypeEncoding(size_t * alignmentPtr, char encoding);

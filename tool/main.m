@@ -103,8 +103,8 @@ int main(int argc, const char * argv[]) {
         if (firstArgReadAsPath) {
             FJSToolExecuteScriptWithArguments(firstArgReadAsPath, [arguments firstObject], arguments);
         }
-        else if ([stdinHandle fjs_isReadable]) {
-            // Execute contents of stdin
+        else if (![stdinHandle fjs_isTerminal]) {
+            // Execute contents of stdin. Whatever is on the other end of the pipe might not have written anything yet, so don't go by if it's readable.
             NSData *stdinData = [stdinHandle readDataToEndOfFile];
             NSString *string = [[NSString alloc] initWithData:stdinData encoding:NSUTF8StringEncoding];
             if (!string) {
@@ -112,6 +112,10 @@ int main(int argc, const char * argv[]) {
                 exit(1);
             }
             FJSToolExecuteScriptWithArguments(string, nil, arguments);
+        }
+        else if ([arguments count] && ![[arguments firstObject] isEqualToString:@"--"]) {
+            fprintf(stderr, "%s: can't read %s\n", program_name, [[arguments firstObject] UTF8String]);
+            exit(1);
         }
         else {
             // Interactive mode

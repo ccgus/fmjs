@@ -87,6 +87,10 @@ static NSString *COSUTTypeFunction = @"R.function";
 
 - (instancetype)makeTable:(NSString*)tableName {
     
+    if ([self isMissingFromDatabase]) {
+        [NSException raise:NSInvalidArgumentException format:@"Can't make '%@', because the table '%@' hasn't been made.", tableName, _tablePath];
+    }
+    
     FJSSuite *sub = [self subTableWithName:tableName];
     
     // FIXME: make sure to return an existing one if it's already around
@@ -157,9 +161,23 @@ static NSString *COSUTTypeFunction = @"R.function";
 //
 //}
 
+// subTableWithName: will give you a table which was never made. It doesn't have an ID, and only the root is allowed to be like that.
+- (BOOL)isMissingFromDatabase {
+    return _tablePath && !_tableID;
+}
+
+// Raising would leak the FJSValues we've been handed, since ARC doesn't clean up after exceptions.
+- (void)reportReason:(NSString *)reason inRuntime:(FJSRuntime *)runtime {
+    [runtime reportNSException:[NSException exceptionWithName:NSInvalidArgumentException reason:reason userInfo:nil]];
+}
+
 - (BOOL)hasFJSValueForKeyedSubscript:(NSString *)key inRuntime:(FJSRuntime*)runtime {
     
     if ([self respondsToSelector:NSSelectorFromString(key)] || [self respondsToSelector:NSSelectorFromString([key stringByAppendingString:@":"])]) {
+        return NO;
+    }
+    
+    if ([self isMissingFromDatabase]) {
         return NO;
     }
     
@@ -188,6 +206,10 @@ static NSString *COSUTTypeFunction = @"R.function";
         return nil;
     }
     
+    if ([self isMissingFromDatabase]) {
+        return nil;
+    }
+    
     __block id value = nil; // why two types?!
     __block FJSValue *returnValue = nil;
     
@@ -209,7 +231,9 @@ static NSString *COSUTTypeFunction = @"R.function";
             }
             else if ([(__bridge id)uti isEqualToString:COSUTTypeNumber]) {
                 value = [rs objectForColumn:@"data"];
-                assert([value isKindOfClass:[NSNumber class]]);
+                if (![value isKindOfClass:[NSNumber class]]) {
+                    value = @(NAN); // SQLite stores NaN as null.
+                }
             }
             else if ([(__bridge id)uti isEqualToString:COSUTTypeTable]) {
                 value = [self subTableWithName:key];
@@ -222,6 +246,9 @@ static NSString *COSUTTypeFunction = @"R.function";
             }
             else {
                 value = [rs dataForColumn:@"data"];
+                if (!value) {
+                    value = [NSData data]; // This is nil when there aren't any bytes.
+                }
             }
             
             [rs close];
@@ -255,6 +282,11 @@ static NSString *COSUTTypeFunction = @"R.function";
 - (BOOL)setFJSValue:(FJSValue*)value forKeyedSubscript:(NSString*)key inRuntime:(FJSRuntime*)runtime {
     
     
+    if ([self isMissingFromDatabase]) {
+        [self reportReason:[NSString stringWithFormat:@"Can't set '%@', because the table '%@' hasn't been made. Use makeTable() first.", key, _tablePath] inRuntime:runtime];
+        return YES;
+    }
+    
     NSString *uuid = nil;
     NSString *uti = (id)kUTTypeData;
     
@@ -274,7 +306,10 @@ static NSString *COSUTTypeFunction = @"R.function";
         uti = COSUTTypeTable;
         
         uuid = [(FJSSuite*)obj tableID];
-        assert([(FJSSuite*)obj tableID]);
+        if (!uuid) {
+            [self reportReason:[NSString stringWithFormat:@"Can't set '%@' to a table which wasn't made with makeTable().", key] inRuntime:runtime];
+            return YES;
+        }
         
         obj = [NSNull null];
     }
@@ -308,10 +343,6 @@ static NSString *COSUTTypeFunction = @"R.function";
             }
         }
         
-        if ([_tablePath length]) {
-            assert(_tableID);
-        }
-        
     }];
     
     return YES;
@@ -323,7 +354,7 @@ static NSString *COSUTTypeFunction = @"R.function";
     
     [_q inDatabase:^(FJSDatabase *db) {
         
-        NSString *query = @"select name from R where uti = ? and parentID = ?";
+        NSString *query = @"select name, uniqueID from R where uti = ? and parentID = ?";
         
         if (!_tablePath) {
             query = @"select name, uniqueID from R where uti = ? and parentID is null";

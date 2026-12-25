@@ -117,6 +117,7 @@ NSString *FJSConsoleControllerIsRequestingInterpreterReloadNotification = @"FJSC
     NSMutableString *c = [NSMutableString string];
     
     for (FJSConsoleEntryViewController *controller in _entryViewControllers) {
+        [controller view]; // The indicator isn't there until the view is loaded, and that doesn't happen until it's scrolled to.
         [c appendFormat:@"%@ %@\n", [[controller ioIndicator] stringValue], [controller messageString]];
     }
     

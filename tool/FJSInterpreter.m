@@ -87,7 +87,7 @@ static char ** runtimeCompletion(const char * text, int start, int end);
             FJSValue *value = [runtime evaluateScript:string];
             id obj = [value toObject];
             if (obj) {
-                printf("%s\n", [[[value toObject] description] UTF8String]);
+                printf("%s\n", [[obj description] UTF8String]);
             }
         }
         

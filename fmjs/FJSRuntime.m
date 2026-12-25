@@ -296,7 +296,7 @@ static JSStringRef FJSCreateJSString(NSString *string) {
     else {
         // Iterate over all properties of the exception
         JSObjectRef jsObject = JSValueToObject(_jsContext, exception, NULL);
-        JSPropertyNameArrayRef jsNames = JSObjectCopyPropertyNames(_jsContext, jsObject);
+        JSPropertyNameArrayRef jsNames = FJSCopyPropertyNames(_jsContext, jsObject, NULL);
         size_t count = JSPropertyNameArrayGetCount(jsNames);
         
         NSMutableDictionary *userInfo = [NSMutableDictionary dictionaryWithCapacity:count];

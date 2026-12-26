@@ -53,6 +53,78 @@
     return [FJSValue valueWithInstance:(__bridge CFTypeRef _Nonnull)(p) inRuntime:rt];
 }
 
++ (instancetype)pointerToMemory:(void *)memory ofType:(char)type {
+    
+    FMAssert(FJSTypeEncodingIsNumeric(type));
+    
+    FJSPointer *p = [FJSPointer new];
+    
+    p->cValue.type = type;
+    p->ptr = memory;
+    p->size = FJSSizeOfType([NSString stringWithFormat:@"%c", type]);
+    
+    return p;
+}
+
+// Whatever was there last is copied, so a script which hung on to us can still look at it.
+- (void)forgetMemory {
+    [self readMemory];
+    ptr = &cValue.value;
+    size = sizeof(cValue.value);
+}
+
+- (BOOL)pointsToNumber {
+    return FJSTypeEncodingIsNumeric(cValue.type) && ptr && !_ptrValue;
+}
+
+- (void)readMemory {
+    if ([self pointsToNumber] && ptr != &cValue.value) {
+        memcpy(&cValue.value, ptr, size);
+    }
+}
+
+- (BOOL)hasFJSValueForKeyedSubscript:(NSString *)key inRuntime:(FJSRuntime *)runtime {
+    return [key isEqualToString:@"value"] && [self pointsToNumber];
+}
+
+- (nullable FJSValue *)FJSValueForKeyedSubscript:(NSString *)key inRuntime:(FJSRuntime *)runtime {
+    
+    if (![self hasFJSValueForKeyedSubscript:key inRuntime:runtime]) {
+        return nil;
+    }
+    
+    [self readMemory];
+    return [FJSValue valueWithCValue:cValue inRuntime:runtime];
+}
+
+- (BOOL)setFJSValue:(FJSValue *)value forKeyedSubscript:(NSString *)key inRuntime:(FJSRuntime *)runtime {
+    
+    if (![self hasFJSValueForKeyedSubscript:key inRuntime:runtime]) {
+        return NO;
+    }
+    
+    NSNumber *number = nil;
+    if (cValue.type == _C_BOOL) {
+        number = @([value toBOOL]);
+    }
+    else if (cValue.type == _C_FLT || cValue.type == _C_DBL) {
+        number = @([value toDouble]);
+    }
+    else {
+        number = @([value toLongLong]);
+    }
+    
+    FJSSymbol *symbol = [FJSSymbol new];
+    [symbol setRuntimeType:[NSString stringWithFormat:@"%c", cValue.type]];
+    cValue = [[FJSValue valueWithNumber:number unboxedAsSymbol:symbol inRuntime:runtime] cValue];
+    
+    if (ptr != &cValue.value) {
+        memcpy(ptr, &cValue.value, size);
+    }
+    
+    return YES;
+}
+
 - (void)retainReturnedObject {
     if (cValue.type == _C_ID) {
         [self setReturnedObject:(__bridge id)cValue.value.pointerValue];
@@ -67,6 +139,9 @@
 }
 
 - (long long)toInt {
+    
+    [self readMemory];
+    
     switch (cValue.type) {
         case _C_BOOL:       return cValue.value.boolValue;
         case _C_CHR:        return cValue.value.charValue;
@@ -87,6 +162,8 @@
 }
 
 - (double)toDouble {
+    
+    [self readMemory];
     
     if (cValue.type == _C_FLT) {
         return cValue.value.floatValue;

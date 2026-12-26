@@ -11,6 +11,7 @@
 #import "FJSPrivate.h"
 #import "FJSRuntime.h"
 #import "FJSUtil.h"
+#import "FJSBlock.h"
 #import "TDConglomerate.h"
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -274,11 +275,6 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. Got a JavaScript value when %@ was needed.", idx, [argSymbol runtimeType]];
         }
         
-        if ([[argSymbol runtimeType] hasPrefix:@"@?"] && [v isJSFunction]) {
-            // We used to send along NULL, and most things which take a block crash when they try and call that.
-            return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A block was needed, and JavaScript functions can't be used as blocks.", idx];
-        }
-        
         if ([[argSymbol runtimeType] hasPrefix:@"@?"] && ![v isBlock] && ![v isNull] && ![v isUndefined] && !([v isInstance] && ![v isJSNative] && ![v instance])) {
             // Whoever gets this is going to call it.
             return [NSString stringWithFormat:@"Argument at index %ld is of the wrong type. A block was needed.", idx];
@@ -325,6 +321,74 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
     }
     
     return nil;
+}
+
+// Turns JavaScript functions into blocks, for the arguments which need one. Returns nil if there's a function we can't do that for.
+- (nullable NSArray *)argumentsWithBlocksForFunctions:(NSArray *)arguments symbol:(FJSSymbol *)functionSymbol onObject:(nullable id)object reason:(NSString **)outReason {
+    
+    NSMutableArray *newArguments = [NSMutableArray arrayWithCapacity:[arguments count]];
+    
+    NSUInteger idx = 0;
+    for (FJSValue *v in arguments) {
+        
+        NSString *type = idx < [[functionSymbol arguments] count] ? [[[functionSymbol arguments] objectAtIndex:idx] runtimeType] : nil;
+        
+        if (![type hasPrefix:@"@?"] || ![v isJSFunction]) {
+            [newArguments addObject:v];
+            idx++;
+            continue;
+        }
+        
+        FJSSymbol *blockSymbol = [functionSymbol blockSymbolForArgumentAtIndex:idx onObject:object];
+        if (![blockSymbol returnValue]) {
+            *outReason = [NSString stringWithFormat:@"Argument at index %ld needs a block, but a JavaScript function can't be used because the block's types aren't in a bridgesupport file.", idx];
+            return nil;
+        }
+        
+        id block = [FJSBlock blockWithFunction:v symbol:blockSymbol inRuntime:_runtime];
+        if (!block) {
+            *outReason = [NSString stringWithFormat:@"Argument at index %ld needs a block which uses a type that JavaScript functions can't be used with.", idx];
+            return nil;
+        }
+        
+        [newArguments addObject:[FJSValue valueWithBlock:(__bridge CFTypeRef)block inRuntime:_runtime]];
+        idx++;
+    }
+    
+    return newArguments;
+}
+
+- (nullable FJSValue *)convertReturnedValue:(FJSValue *)value toSymbol:(FJSSymbol *)symbol keepingAlive:(NSMutableArray *)coercedArguments reason:(NSString **)outReason {
+    
+    // This has all of the same problems as passing an argument to something.
+    FJSSymbol *functionSymbol = [FJSSymbol new];
+    [functionSymbol addArgument:symbol];
+    
+    NSString *reason   = nil;
+    NSError *argsErr   = nil;
+    NSArray *arguments = [self argumentsWithBlocksForFunctions:@[value] symbol:functionSymbol onObject:nil reason:&reason];
+    
+    if (arguments && ![self checkArgumentsWithSymbol:functionSymbol usingArguments:arguments isFJSRuntimeCall:NO error:&argsErr]) {
+        reason = [argsErr localizedDescription];
+    }
+    
+    if (!reason) {
+        reason = [self reasonArgumentsCantBePassed:arguments toSymbol:functionSymbol];
+    }
+    
+    if (reason) {
+        *outReason = [reason stringByReplacingOccurrencesOfString:@"Argument at index 0" withString:@"The value returned from the function"];
+        return nil;
+    }
+    
+    value = [arguments firstObject];
+    [coercedArguments addObject:value];
+    
+    if ([value isJSNative] && ![[symbol runtimeType] hasPrefix:@"{"]) {
+        [value pushJSValueToNativeType:[symbol runtimeType]];
+    }
+    
+    return [self argumentValue:value coercedForSymbol:symbol keepingAlive:coercedArguments];
 }
 
 // Methods like contentsOfDirectoryAtPath:error: hand back autoreleased objects. The script might not look at it till later.
@@ -441,7 +505,12 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
             return [FJSValue valueWithUndefinedInRuntime:_runtime];
         }
         
-        NSString *badArgumentReason = isInFJSRuntimeCall ? nil : [self reasonArgumentsCantBePassed:arguments toSymbol:functionSymbol];
+        NSString *badArgumentReason = nil;
+        if (!isInFJSRuntimeCall) {
+            arguments = [self argumentsWithBlocksForFunctions:arguments symbol:functionSymbol onObject:object reason:&badArgumentReason];
+            badArgumentReason = badArgumentReason ? badArgumentReason : [self reasonArgumentsCantBePassed:arguments toSymbol:functionSymbol];
+        }
+        
         if (badArgumentReason) {
             [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:badArgumentReason userInfo:nil]];
             return [FJSValue valueWithUndefinedInRuntime:_runtime];
@@ -743,7 +812,9 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
     }
     
 
-    NSString *badArgumentReason = [self reasonArgumentsCantBePassed:_args toSymbol:functionSymbol];
+    NSString *badArgumentReason = nil;
+    NSArray *arguments = [self argumentsWithBlocksForFunctions:_args symbol:functionSymbol onObject:nil reason:&badArgumentReason];
+    badArgumentReason = badArgumentReason ? badArgumentReason : [self reasonArgumentsCantBePassed:arguments toSymbol:functionSymbol];
     if (badArgumentReason) {
         [_runtime reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:badArgumentReason userInfo:nil]];
         return [FJSValue valueWithUndefinedInRuntime:_runtime];
@@ -785,7 +856,7 @@ static NSString *FJSReasonPointerCantBeUsed(FJSPointer *pointer, NSString *runti
         }
         
         for (NSInteger symbolArgIndex = 0; ffiArgIndex < ffiArgumentCount; ffiArgIndex++, symbolArgIndex++) {
-            FJSValue *arg     = [_args objectAtIndex:symbolArgIndex];
+            FJSValue *arg     = [arguments objectAtIndex:symbolArgIndex];
             FJSSymbol *argSym = [[[_f symbol] arguments] objectAtIndex:symbolArgIndex];
             assert(argSym);
             

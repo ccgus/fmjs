@@ -518,6 +518,10 @@ static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObje
         id objectUnwrapped = [valueFromJSObject toObject];
         id objcSubscriptedObjectToReturn = nil;
         
+        if ([[valueFromJSObject instance] isKindOfClass:[FJSPointer class]]) {
+            objectUnwrapped = [valueFromJSObject instance]; // toObject is what the pointer is pointing to.
+        }
+        
         if ([objectUnwrapped respondsToSelector:@selector(FJSValueForKeyedSubscript:inRuntime:)]) {
             FJSValue *v = [objectUnwrapped FJSValueForKeyedSubscript:propertyName inRuntime:self];
             if (v) {

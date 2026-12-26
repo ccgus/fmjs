@@ -1411,7 +1411,7 @@ static BOOL FJSCaptureJSValueInstancesForDebugging;
         return [[self instance] doubleValue];
     }
     
-    if (_cValue.type == _C_PTR && ![[_symbol runtimeType] hasPrefix:@"^{C"]) {
+    if (_cValue.type == _C_PTR && ![[_symbol runtimeType] hasPrefix:@"^{C"] && ![[_symbol runtimeType] isEqualToString:@"^v"]) {
         // We're probably pointing to a struct.
         double *d = _cValue.value.pointerValue;
         return d ? *d : 0;

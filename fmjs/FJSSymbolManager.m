@@ -26,6 +26,7 @@
 @property (strong) FJSSymbol *currentCFType;
 @property (assign) NSInteger methodTypeDepth; // Greater than 1 when we're in the arguments of a block or function pointer.
 @property (assign) NSInteger functionTypeDepth;
+@property (strong) NSMutableArray *currentTypes; // The <arg>s and <retval>s we're inside of. Blocks are a FJSSymbol, and everything else is a NSNull.
 @property (strong) NSMutableDictionary *symbols;
 @property (strong) NSMutableDictionary *cfTypeToSymbolLUT;
 @property (strong) NSArray *symNames;
@@ -210,6 +211,7 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     else if ([elementName isEqualToString:@"function"]) {
         _currentFunction = sym;
         _functionTypeDepth = 0;
+        _currentTypes = [NSMutableArray array];
     }
     else if ([elementName isEqualToString:@"class"]) {
         
@@ -224,6 +226,7 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     else if ([elementName isEqualToString:@"method"]) {
         _currentMethod = sym;
         _methodTypeDepth = 0;
+        _currentTypes = [NSMutableArray array];
         NSString *s = [attributeDict objectForKey:@"selector"];
         if (s) {
             [sym setSelector:NSSelectorFromString(s)];
@@ -253,9 +256,39 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
     }
     
     
+    FJSSymbol *blockSymbol = nil;
+    if ((_currentMethod || _currentFunction) && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
+        
+        FJSSymbol *outerBlock = [[_currentTypes lastObject] isKindOfClass:[FJSSymbol class]] ? [_currentTypes lastObject] : nil;
+        
+        if ([elementName isEqualToString:@"arg"]) {
+            [outerBlock addArgument:sym];
+        }
+        else {
+            [outerBlock setReturnValue:sym];
+        }
+        
+        if ([type hasPrefix:@"@?"]) {
+            blockSymbol = [FJSSymbol new];
+            [blockSymbol setSymbolType:@"block"];
+            [sym setBlockSymbol:blockSymbol];
+        }
+        
+        [_currentTypes addObject:blockSymbol ? blockSymbol : [NSNull null]];
+    }
+    
     if (_currentMethod && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
         
         _methodTypeDepth++;
+        
+        if (_methodTypeDepth == 1 && blockSymbol && [elementName isEqualToString:@"arg"]) {
+            
+            if (![_currentMethod bridgeBlocks]) {
+                [_currentMethod setBridgeBlocks:[NSMutableDictionary dictionary]];
+            }
+            
+            [[_currentMethod bridgeBlocks] setObject:blockSymbol forKey:@([[attributeDict objectForKey:@"index"] integerValue])];
+        }
         
         if (_methodTypeDepth == 1 && [[attributeDict objectForKey:@"printf_format"] boolValue]) {
             [_currentMethod setFormatArgument:@([[attributeDict objectForKey:@"index"] integerValue])];
@@ -338,6 +371,11 @@ static FJSSymbolManager *FJSSymbolManagerSharedInstance = nil;
 
 // sent when an end tag is encountered. The various parameters are supplied as above.
 - (void)parser:(NSXMLParser *)parser didEndElement:(NSString *)elementName namespaceURI:(nullable NSString *)namespaceURI qualifiedName:(nullable NSString *)qName {
+    
+    if ((_currentMethod || _currentFunction) && ([elementName isEqualToString:@"arg"] || [elementName isEqualToString:@"retval"])) {
+        [_currentTypes removeLastObject];
+    }
+    
     if ([elementName isEqualToString:@"function"]) {
         _currentFunction = nil;
     }

@@ -1237,8 +1237,6 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
 
 - (void)testFunctionToBlock {
     
-    // FIXME: how are we going to do JS functions to blocks?
-    
     // FJSTraceFunctionCalls = YES;
     
     FJSTestClass *testClass = [FJSTestClass new];
@@ -1251,15 +1249,24 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     FJSSymbol *otherSym = [FJSSymbol symbolForName:@"testFunctionToBlock_argObjDict" inObject:testClass];
     XCTAssert(otherSym);
     
-//    FJSRuntime *runtime = [FJSRuntime new];
-//
-//
-//    runtime[@"testClass"] = testClass;
-//    [runtime evaluateScript:@"testClass.testFunctionToBlock(function(tc) { tc.passedInt = 17; })"];
-//
-//     XCTAssert(testClass.passedInt == 17);
-//
-//    [runtime shutdown];
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    __block NSException *caught = nil;
+    [runtime setExceptionHandler:^(FJSRuntime *rt, NSException *exception) {
+        caught = exception;
+    }];
+    
+    runtime[@"testClass"] = testClass;
+    [runtime evaluateScript:@"testClass.testFunctionToBlock(function(tc) { tc.passedInt = 17; })"];
+    
+    XCTAssertNil(caught);
+    XCTAssert(testClass.passedInt == 17);
+    
+    // There's nothing in the bridgesupport for this one, so we don't know what the block takes.
+    [runtime evaluateScript:@"testClass.testFunctionToBlock_argObjDict(function(tc) { }, null)"];
+    XCTAssert([[caught reason] containsString:@"bridgesupport"], @"%@", caught);
+    
+    [runtime shutdown];
 }
 
 
@@ -3520,15 +3527,36 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
         caught = exception;
     }];
     
-    // There isn't a way to do this yet, but it shouldn't assert or send along a null block, which NSPredicate crashes on.
-    [runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { return true; }).evaluateWithObject(2);"];
-    XCTAssert(caught);
+    XCTAssert([[runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { return o > 1; }).evaluateWithObject(2);"] toBOOL]);
+    XCTAssert(![[runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { return o > 1; }).evaluateWithObject(1);"] toBOOL]);
     
-    caught = nil;
-    [runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { return true; });"];
-    XCTAssert([[caught reason] containsString:@"block"], @"%@", caught);
+    NSArray *sorted = [[runtime evaluateScript:@"NSArray.arrayWithArray([3, 1, 2]).sortedArrayUsingComparator((a, b) => a - b);"] toObject];
+    XCTAssert([sorted isEqualToArray:(@[@1, @2, @3])], @"%@", sorted);
     
-    // Real blocks are fine, and so is null when it's allowed.
+    // Stopping early, and holding on to stop for longer than we should.
+    NSString *s = [[runtime evaluateScript:@"var kept, seen = ''; NSArray.arrayWithArray([1, 2, 3]).enumerateObjectsUsingBlock(function(o, idx, stop) { seen += idx + ':' + stop.value + ' '; stop.value = idx == 1; kept = stop; }); kept.value = false; seen + kept.value;"] toObject];
+    XCTAssert([s isEqualToString:@"0:false 1:false false"], @"%@", s);
+    
+    // Structs, and a property.
+    s = [[runtime evaluateScript:@"var ranges = ''; NSString.stringWithString('a bc').enumerateSubstringsInRange_options_usingBlock(NSMakeRange(0, 4), NSStringEnumerationByWords, function(sub, range, enclosing, stop) { ranges += sub + range.location + range.length; }); ranges;"] toObject];
+    XCTAssert([s isEqualToString:@"a01bc22"], @"%@", s);
+    
+    s = [[runtime evaluateScript:@"var ran = ''; var op = NSBlockOperation.blockOperationWithBlock(function() { ran += 'a'; }); op.completionBlock = function() { }; op.start(); ran;"] toObject];
+    XCTAssert([s isEqualToString:@"a"], @"%@", s);
+    
+    // A plain C struct isn't an object.
+    XCTAssert([[runtime evaluateScript:@"var ct = 0; CGPathApplyWithBlock(CGPathCreateWithRect(CGRectMake(0, 0, 5, 5), null), function(e) { ct++; '' + e; }); ct;"] toLong] == 5);
+    XCTAssertNil(caught);
+    
+    // Exceptions and bad return values are reported, and the block returns 0.
+    s = [[runtime evaluateScript:@"NSPredicate.predicateWithBlock(function(o, b) { throw new Error('oh no'); }).evaluateWithObject(2) + '';"] toObject];
+    XCTAssert([s isEqualToString:@"false"], @"%@", s);
+    XCTAssert([[caught reason] containsString:@"oh no"], @"%@", caught);
+    
+    [runtime evaluateScript:@"NSArray.arrayWithArray([3, 1]).sortedArrayUsingComparator(function() { return NSDate.date(); });"];
+    XCTAssert([[caught reason] containsString:@"returned from the function"], @"%@", caught);
+    
+    // Real blocks still work, and so does null when it's allowed.
     caught = nil;
     __block NSInteger callCount = 0;
     runtime[@"b"] = ^{ callCount++; };
@@ -3536,7 +3564,126 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     XCTAssertNil(caught);
     XCTAssert(callCount == 1);
     
+    [runtime evaluateScript:@"kept = null; op = null;"];
     [runtime shutdown];
+}
+
+- (void)testJavaScriptFunctionAsBlockTypes {
+    
+    // The signature for a block has the full types for any blocks it takes, so bridgesupport isn't needed for these.
+    FJSRuntime *runtime = [FJSRuntime new];
+    
+    __block NSException *caught = nil;
+    [runtime setExceptionHandler:^(FJSRuntime *rt, NSException *exception) {
+        caught = exception;
+    }];
+    
+    __block NSString *result = nil;
+    
+    runtime[@"numbers"] = ^(double (^b)(BOOL, char, unsigned char, short, unsigned short, int, unsigned int, long, unsigned long, float, double)) {
+        result = [NSString stringWithFormat:@"%g", b(YES, -1, 200, -300, 60000, -70000, 4000000000, -5000000000, 6000000000, .5, .25)];
+    };
+    [runtime evaluateScript:@"numbers(function() { nums = Array.from(arguments).join(' '); return 1.5; });"];
+    XCTAssert([result isEqualToString:@"1.5"], @"%@", result);
+    result = [runtime[@"nums"] toObject];
+    XCTAssert([result isEqualToString:@"true -1 200 -300 60000 -70000 4000000000 -5000000000 6000000000 0.5 0.25"], @"%@", result);
+    
+    runtime[@"small"] = ^(BOOL (^a)(void), short (^b)(void), unsigned char (^c)(void), float (^d)(void), int (^e)(void), unsigned long (^f)(void)) {
+        result = [NSString stringWithFormat:@"%d %d %d %g %d %lu", a(), b(), c(), d(), e(), f()];
+    };
+    [runtime evaluateScript:@"small(() => true, () => -2, () => 250, () => .5, () => -70000, () => 6000000000);"];
+    XCTAssert([result isEqualToString:@"1 -2 250 0.5 -70000 6000000000"], @"%@", result);
+    [runtime evaluateScript:@"small(() => {}, () => {}, () => null, () => {}, () => { throw 1; }, () => {});"];
+    XCTAssert([result isEqualToString:@"0 0 0 0 0 0"], @"%@", result);
+    caught = nil;
+    
+    // Bigger than what fits in registers, just big enough, and floats.
+    runtime[@"structs"] = ^(CGRect (^a)(CGRect, NSRange), NSRange (^b)(void), CGPoint (^c)(void), CGRect (^d)(void)) {
+        result = [NSString stringWithFormat:@"%@ %@ %@ %@", NSStringFromRect(a(CGRectMake(1, 2, 3, 4), NSMakeRange(5, 6))), NSStringFromRange(b()), NSStringFromPoint(c()), NSStringFromRect(d())];
+    };
+    [runtime evaluateScript:@"structs(function(r, range) { r.origin.x = range.length; return r; }, () => NSMakeRange(7, 8), () => CGPointMake(9, 10), () => null);"];
+    XCTAssert([result isEqualToString:@"{{6, 2}, {3, 4}} {7, 8} {9, 10} {{0, 0}, {0, 0}}"], @"%@", result);
+    XCTAssertNil(caught);
+    [runtime evaluateScript:@"structs(() => 5, () => CGPointMake(1, 2), () => 'a', () => NSDate.date());"];
+    XCTAssert(caught);
+    caught = nil;
+    
+    runtime[@"others"] = ^(const char *(^a)(const char *), SEL (^b)(SEL), Class (^c)(Class), id (^d)(id), CGColorRef (^e)(CGColorRef)) {
+        CGColorRef color = CGColorCreateGenericRGB(1, 0, 0, 1);
+        result = [NSString stringWithFormat:@"%s %@ %@ %@ %d", a("abc"), NSStringFromSelector(b(@selector(count))), c([NSArray class]), d(@"x"), e(color) == color];
+        CGColorRelease(color);
+    };
+    [runtime evaluateScript:@"others(s => s + 'd', s => s + ':', c => NSString, o => o + 'y', c => c);"];
+    XCTAssert([result isEqualToString:@"abcd count: NSString xy 1"], @"%@", result);
+    XCTAssertNil(caught);
+    
+    // Blocks which take blocks, which take blocks.
+    runtime[@"nested"] = ^(void (^a)(void (^)(NSString *))) {
+        a(^(NSString *s) { result = s; });
+    };
+    [runtime evaluateScript:@"nested(function(callback) { callback('nested!'); });"];
+    XCTAssert([result isEqualToString:@"nested!"], @"%@", result);
+    
+    runtime[@"returnsBlock"] = ^(int (^(^a)(void))(int)) {
+        result = [NSString stringWithFormat:@"%d", a()(4)];
+    };
+    [runtime evaluateScript:@"returnsBlock(() => (x => x * 2));"];
+    XCTAssert([result isEqualToString:@"8"], @"%@", result);
+    XCTAssertNil(caught);
+    
+    [runtime shutdown];
+}
+
+- (void)testJavaScriptFunctionAsBlockLifetime {
+    
+    __block NSInteger exceptionCount = 0;
+    int (^block)(int) = nil;
+    __weak id weakBlock = nil;
+    
+    @autoreleasepool {
+        
+        FJSRuntime *runtime = [FJSRuntime new];
+        [runtime setExceptionHandler:^(FJSRuntime *rt, NSException *exception) {
+            exceptionCount++;
+        }];
+        
+        __block int (^kept)(int) = nil;
+        runtime[@"keep"] = ^(int (^b)(int)) { kept = [b copy]; };
+        
+        // Nothing in JavaScript is holding on to the function.
+        [runtime evaluateScript:@"(function() { var base = 10; keep(function(i) { return base + i; }); })();"];
+        block = kept;
+        weakBlock = kept;
+        [runtime garbageCollect];
+        [runtime evaluateScript:@"var junk = []; for (var i = 0; i < 100000; i++) { junk.push({a: i}); } junk = null;"];
+        [runtime garbageCollect];
+        XCTAssert(block(5) == 15);
+        
+        // Any thread will do, including when the runtime is busy.
+        __block int total = 0;
+        dispatch_apply(100, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^(size_t idx) {
+            int i = block((int)idx);
+            @synchronized (runtime) {
+                total += i;
+            }
+        });
+        XCTAssert(total == 5950, @"%d", total);
+        
+        // The block gets rid of itself while it's running.
+        runtime[@"dropBlock"] = ^{ kept = nil; };
+        [runtime evaluateScript:@"keep(function(i) { dropBlock(); return i * 3; });"];
+        XCTAssert(kept(4) == 12);
+        XCTAssertNil(kept);
+        
+        [runtime shutdown];
+    }
+    
+    // The runtime is long gone.
+    XCTAssert(block(5) == 0);
+    XCTAssert(exceptionCount == 0);
+    
+    block = nil;
+    XCTAssertNil(weakBlock);
 }
 
 - (void)testConvertingProxyWhichThrows {

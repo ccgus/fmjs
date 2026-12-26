@@ -25,7 +25,7 @@ If runtime information is available, we'll try and do the right conversions. If 
 * From JS Number: long (NSInteger)
 * From JS Objects NSDictionary?
 * From JS Null: nil
-* From JS Function: Not handled
+* From JS Function: A block, when that's what is needed (see below)
 * From JS Undefined: Not handled
 
 
@@ -43,6 +43,44 @@ runtime[@"funkItUp"] = ^(NSString *what) {
 [runtime evaluateScript:@"funkItUp('funky');"];
 
 ```
+
+
+### Pass JavaScript functions to things which take blocks:
+
+``` JavaScript
+
+var sorted = names.sortedArrayUsingComparator((a, b) => a.length() - b.length());
+
+names.enumerateObjectsUsingBlock(function(name, idx, stop) {
+    if (idx == 10) {
+        stop.value = true;
+    }
+});
+
+```
+
+The types for the block come from bridgesupport files, or from the block's signature if you're passing a function to a block which takes a block. If FMJS can't find them, you'll get an exception. For methods in your own classes, add something like this to a bridgesupport file and load it with `-[FJSSymbolManager parseBridgeFileAtPath:]`:
+
+``` XML
+
+<class name='MyClass'>
+    <method selector='fetchWithCompletionHandler:'>
+        <arg index='0' type='@?' function_pointer='true'>
+            <arg type='@'/>
+            <retval type='v'/>
+        </arg>
+    </method>
+</class>
+
+```
+
+A few things to know:
+
+* Pointers to numbers, like `BOOL *stop`, are read and written with `.value`.
+* If the function throws, the exception handler is called and the block returns 0 or nil.
+* The function sticks around for as long as the block does, or until the runtime is shut down. After that, calling the block does nothing and returns 0 or nil.
+* Blocks can be called from any thread, and more than one can be running at a time.
+* This needs macOS 10.15 or later.
 
 
 ### Custom Conversions

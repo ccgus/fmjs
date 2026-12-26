@@ -39,6 +39,7 @@ static const void * const kDispatchQueueRecursiveSpecificKey = &kDispatchQueueRe
 @property (strong) NSMutableArray<NSURL*> *currentlyLoadingModuleURL;
 @property (strong) FJSRunLoopThread *runloopThread;
 @property (strong) NSMapTable *instanceLookupTable;
+@property (strong) NSHashTable<FJSBlock*> *functionBlocks; // The JavaScript functions which are being used as blocks. Weak, since they belong to the blocks.
 @end
 
 
@@ -99,6 +100,24 @@ static JSStringRef FJSCreateJSString(NSString *string) {
                 @"<signatures version='1.0'>"
                     @"<function name='FJSAssertObject'><arg type='@'/></function>"
                     @"<function name='FJSAssert'><arg type='B'/></function>"
+                    // Properties which are blocks aren't in Apple's bridgesupport files, so here are the ones you're likely to want.
+                    @"<class name='NSOperation'><method selector='setCompletionBlock:'><arg index='0' type='@?'><retval type='v'/></arg></method></class>"
+                    @"<class name='NSTask'><method selector='setTerminationHandler:'><arg index='0' type='@?'><arg type='@'/><retval type='v'/></arg></method></class>"
+                    @"<class name='NSFileHandle'>"
+                        @"<method selector='setReadabilityHandler:'><arg index='0' type='@?'><arg type='@'/><retval type='v'/></arg></method>"
+                        @"<method selector='setWriteabilityHandler:'><arg index='0' type='@?'><arg type='@'/><retval type='v'/></arg></method>"
+                    @"</class>"
+                    @"<class name='NSProgress'>"
+                        @"<method selector='setCancellationHandler:'><arg index='0' type='@?'><retval type='v'/></arg></method>"
+                        @"<method selector='setPausingHandler:'><arg index='0' type='@?'><retval type='v'/></arg></method>"
+                        @"<method selector='setResumingHandler:'><arg index='0' type='@?'><retval type='v'/></arg></method>"
+                    @"</class>"
+                    @"<class name='NSXPCConnection'>"
+                        @"<method selector='setInterruptionHandler:'><arg index='0' type='@?'><retval type='v'/></arg></method>"
+                        @"<method selector='setInvalidationHandler:'><arg index='0' type='@?'><retval type='v'/></arg></method>"
+                    @"</class>"
+                    @"<class name='NSAnimationContext'><method selector='setCompletionHandler:'><arg index='0' type='@?'><retval type='v'/></arg></method></class>"
+                    @"<class name='CATransaction'><method class_method='true' selector='setCompletionBlock:'><arg index='0' type='@?'><retval type='v'/></arg></method></class>"
              //       @"<class name='NSNumber'><method selector='Symbol.toPrimitive'><retval type64='@'/></method></class>"
              //       @"<class name='NSString'><method selector='Symbol.toPrimitive'><retval type64='@'/></method></class>"
                 "</signatures>";
@@ -111,6 +130,7 @@ static JSStringRef FJSCreateJSString(NSString *string) {
         dispatch_queue_set_specific(_evaluateQueue, kDispatchQueueSpecificKey, (__bridge void *)self, NULL);
         
         _runtimeObjectNames = [NSMutableSet set];
+        _functionBlocks = [NSHashTable weakObjectsHashTable];
         _cachedModules = [NSMutableDictionary dictionary];
         _loadingModules = [NSMutableDictionary dictionary];
         _currentlyLoadingModuleURL = [NSMutableArray array];
@@ -217,6 +237,14 @@ static JSStringRef FJSCreateJSString(NSString *string) {
         [_instanceLookupTable removeAllObjects];
 #endif
         
+        // Someone could be holding on to these for a long time (or forever), and they keep our context from going away.
+        NSArray *blocks = nil;
+        @synchronized (_functionBlocks) {
+            blocks = [_functionBlocks allObjects];
+        }
+        [blocks makeObjectsPerformSelector:@selector(invalidate)];
+        blocks = nil;
+        
         JSClassRelease(_globalClass);
         
         [self garbageCollect];
@@ -224,6 +252,12 @@ static JSStringRef FJSCreateJSString(NSString *string) {
         JSGlobalContextRelease(_jsContext);
         
         _jsContext = nil;
+    }
+}
+
+- (void)addFunctionBlock:(FJSBlock*)block {
+    @synchronized (_functionBlocks) {
+        [_functionBlocks addObject:block];
     }
 }
 

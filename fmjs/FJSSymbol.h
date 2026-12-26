@@ -27,6 +27,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (strong) NSMutableArray *instanceMethods;
 @property (strong) FJSSymbol *returnValue;
 @property (strong) NSMutableDictionary<NSNumber*, NSString*> *bridgeStructTypes; // For methods in bridgesupport. Argument index -> struct type, with -1 for the return value.
+@property (strong) NSMutableDictionary<NSNumber*, FJSSymbol*> *bridgeBlocks; // For methods in bridgesupport. Argument index -> the types for the block.
+@property (strong) FJSSymbol *blockSymbol; // For arguments which are blocks, if we know what the block's arguments are.
 @property (strong) NSNumber *formatArgument; // For methods in bridgesupport. The index of the printf style format, if there is one.
 @property (assign) BOOL isPrintfFormat; // For arguments.
 @property (assign) BOOL isClassMethod;
@@ -45,6 +47,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable FJSSymbol*)symbolForName:(NSString*)name inObject:(nullable id)object;
 + (nullable FJSSymbol*)symbolForBlockTypeEncoding:(const char*)typeEncoding;
 + (nullable FJSSymbol*)symbolForCFType:(NSString*)cftype;
+
+// The types for a block which is an argument to a function, method, or another block. This is nil if they aren't in bridgesupport or the encoding.
+- (nullable FJSSymbol*)blockSymbolForArgumentAtIndex:(NSUInteger)idx onObject:(nullable id)object;
 
 - (BOOL)returnsRetained;
 - (BOOL)isPointer;

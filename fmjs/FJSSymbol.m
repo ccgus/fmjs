@@ -45,6 +45,8 @@
     sym->_instanceMethods = _instanceMethods;
     sym->_returnValue = _returnValue;
     sym->_bridgeStructTypes = _bridgeStructTypes;
+    sym->_bridgeBlocks = _bridgeBlocks;
+    sym->_blockSymbol = _blockSymbol;
     sym->_typeIDFunctionName = _typeIDFunctionName;
     sym->_formatArgument = _formatArgument;
     sym->_isPrintfFormat = _isPrintfFormat;
@@ -590,6 +592,45 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
     [methodSymbol unmangleArgs]; // {_NSRange=QQ} -> {NSRange=QQ}, same as methods and functions.
     
     return methodSymbol;
+}
+
+- (nullable FJSSymbol*)blockSymbolForArgumentAtIndex:(NSUInteger)idx onObject:(nullable id)object {
+    
+    FJSSymbol *argument = idx < [_arguments count] ? [_arguments objectAtIndex:idx] : nil;
+    
+    if ([argument blockSymbol]) {
+        return [argument blockSymbol];
+    }
+    
+    NSString *type = [argument runtimeType];
+    if ([type hasPrefix:@"@?<"] && [type hasSuffix:@">"]) {
+        // The signature for a block has the full types for any blocks it takes: @?<v@?@"NSString"B>
+        return [FJSSymbol symbolForBlockTypeEncoding:[[type substringWithRange:NSMakeRange(3, [type length] - 4)] UTF8String]];
+    }
+    
+    if (!object || !_name) {
+        return nil;
+    }
+    
+    // The runtime only knows that methods take a block, and not what kind. But bridgesupport does.
+    SEL selector = NSSelectorFromString(_name);
+    BOOL isClass = object == [object class];
+    
+    @synchronized ([FJSSymbolManager sharedManager]) {
+        
+        for (Class k = [object class]; k; k = class_getSuperclass(k)) {
+            
+            FJSSymbol *classSymbol = [FJSSymbol symbolForName:NSStringFromClass(k)];
+            
+            for (FJSSymbol *method in isClass ? [classSymbol classMethods] : [classSymbol instanceMethods]) {
+                if ([method selector] == selector && [[method bridgeBlocks] objectForKey:@(idx)]) {
+                    return [[method bridgeBlocks] objectForKey:@(idx)];
+                }
+            }
+        }
+    }
+    
+    return nil;
 }
 
 - (FJSSymbol*)classMethodNamed:(NSString*)name {

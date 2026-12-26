@@ -4,6 +4,7 @@
 #import "FJSFFI.h"
 #import "FJSUtil.h"
 #import "FJSPointer.h"
+#import "FJSBlock.h"
 
 #define FJSRuntimeLookupKey @"fmjs"
 
@@ -17,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reportNSException:(NSException*)e;
 - (void)reportPossibleJSException:(nullable JSValueRef)exception;
 + (nullable instancetype)runtimeInContext:(JSContextRef)context;
+
+- (void)addFunctionBlock:(FJSBlock*)block;
 
 - (void)pushAsCurrentFJS;
 - (void)popAsCurrentFJS;

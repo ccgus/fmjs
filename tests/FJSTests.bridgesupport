@@ -10,6 +10,12 @@
         </method>
     </class>
     
+    <class name='FJSTestClass'>
+        <method selector='testFunctionToBlock:'>
+            <arg index='0' type='@?' function_pointer='true'><arg type='@'/><arg type='i'/><arg type='@'/><retval type='v'/></arg>
+        </method>
+    </class>
+    
     <function name='FJSTestReturnNil'>
     </function>
     

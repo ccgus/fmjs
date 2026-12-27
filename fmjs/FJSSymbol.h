@@ -32,6 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (strong) NSNumber *formatArgument; // For methods in bridgesupport. The index of the printf style format, if there is one.
 @property (assign) BOOL isPrintfFormat; // For arguments.
 @property (assign) BOOL isClassMethod;
+@property (assign) BOOL isSelectorFirstPart; // The name is only the start of a selector (setObject), and the rest of it comes from the arguments: d.setObject('v', {forKey: 'k'})
 @property (assign) BOOL isCFType;
 @property (strong) NSString *typeIDFunctionName; // For CF types. CGPathGetTypeID, and so on.
 @property (assign) BOOL cfTypeReturnsRetained;
@@ -45,6 +46,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable FJSSymbol*)instanceMethodNamed:(NSString*)name;
 + (nullable FJSSymbol*)symbolForName:(NSString*)name;
 + (nullable FJSSymbol*)symbolForName:(NSString*)name inObject:(nullable id)object;
+
+// selectorName is a real selector with arguments (foo:bar:), and not one of the ways a script can spell it. So underscores are left alone. Methods with an inFJSRuntime: shadow still get that one.
++ (nullable FJSSymbol*)symbolForSelectorName:(NSString*)selectorName inObject:(id)object;
+
+// For methods with more than one argument, where the script gives us the rest of the selector when it's called. nil if there aren't any methods on the object which start with name.
++ (nullable FJSSymbol*)symbolForSelectorFirstPart:(NSString*)name inObject:(id)object;
+
+// setObject for one of the above. It's also foo for foo:, since there might be a foo:bar: as well. nil for everything else.
+- (nullable NSString*)selectorFirstPart;
+
 + (nullable FJSSymbol*)symbolForBlockTypeEncoding:(const char*)typeEncoding;
 + (nullable FJSSymbol*)symbolForCFType:(NSString*)cftype;
 

@@ -46,6 +46,76 @@ NSArray * FJSReturnArrayOfDictionaries(void);
 @property (strong) id randomId;
 @end
 
+@interface FJSTestSelectorClass : NSObject
+@end
+
+@implementation FJSTestSelectorClass {
+    id _emptyIvar;
+}
+
+// These all start with the same thing.
+- (NSString *)load:(id)a {
+    return [NSString stringWithFormat:@"load:%@", a];
+}
+
+- (NSString *)load:(id)a from:(id)b {
+    return [NSString stringWithFormat:@"load:%@ from:%@", a, b];
+}
+
+- (NSString *)load:(id)a from:(id)b into:(id)c {
+    return [NSString stringWithFormat:@"load:%@ from:%@ into:%@", a, b, c];
+}
+
+- (NSString *)load:(id)a options:(NSDictionary *)options {
+    return [NSString stringWithFormat:@"load:%@ options:%@", a, options[@"from"]];
+}
+
+- (NSString *)title {
+    return @"title";
+}
+
+- (NSString *)title:(id)a style:(id)b {
+    return [NSString stringWithFormat:@"title:%@ style:%@", a, b];
+}
+
+- (NSString *)emptyIvar:(id)a other:(id)b {
+    return @"emptyIvar:other:";
+}
+
+- (NSString *)numbers:(int)a and:(double)b range:(NSRange)r {
+    return [NSString stringWithFormat:@"%d %.1f %@", a, b, NSStringFromRange(r)];
+}
+
+- (NSString *)call:(id)a block:(void (^)(void))block {
+    return block ? @"has block" : @"no block";
+}
+
+- (NSString *)under_score:(NSString *)a {
+    return [@"under_score " stringByAppendingString:a];
+}
+
+- (NSString *)under_score:(id)a with_more:(id)b {
+    return [NSString stringWithFormat:@"under_score:%@ with_more:%@", a, b];
+}
+
+- (NSString *)snake_case:(id)a with_more:(id)b {
+    return [NSString stringWithFormat:@"snake_case:%@ with_more:%@", a, b];
+}
+
++ (NSString *)class_under:(id)a {
+    return [NSString stringWithFormat:@"class_under:%@", a];
+}
+
+- (NSString *)under:(id)a score:(id)b {
+    return @"wrong method";
+}
+
+- (NSString *)joinA:(NSDictionary *)a b:(NSDictionary *)b c:(NSDictionary *)c d:(NSDictionary *)d end:(id)end {
+    return [@[a[@"key"], b[@"key"], c[@"key"], d[@"key"]] componentsJoinedByString:@","];
+}
+
+@end
+
 @implementation FJSTestClass
 
 - (instancetype)init {
@@ -2375,28 +2445,211 @@ static void FJSTestImageDataRelease(void *info, const void *data, size_t size) {
     [runtime shutdown];
 }
 
-- (void)testExperimentalMethodCall {
+- (void)testSelectorsAsKeys {
     
     FJSRuntime *runtime = [[FJSRuntime alloc] init];
     
-    XCTAssert([runtime evaluateScript:@"var c = FJSTestClass.new();"]);
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        XCTFail(@"%@", exception);
+    }];
     
-    //
-    FJSValue *df = [runtime evaluateScript:@"c.ƒ({addDouble: 120, float: 4.5})"];
+    [runtime evaluateScript:@"var c = FJSTestClass.new(); var m = FJSTestSelectorClass.new();"];
     
-    XCTAssert(df);
-    XCTAssert(FJSEqualFloats([df toDouble], 124.5));
+    NSDictionary *expected = @{
+        @"c['joinString:withString:']('a', 'b')": @"a-b",
+        @"c['joinString:withString']('a', 'b')": @"a-b",
+        @"c['shadowJoin:with:']('a', 'b')": @"a~b",
+        @"c['preferShadow:with:'](1, 2)": @"shadow",
+        @"FJSTestClass['classJoinString:withString:']('a', 'b')": @"a+b",
+        
+        // There's an under:score: as well, which shouldn't be mixed up with under_score:
+        @"m['under_score:']('a')": @"under_score a",
+        @"m['under:score:']('a', 'b')": @"wrong method",
+        @"m.under_score_('a', 'b')": @"wrong method",
+        @"m['under_score:with_more:']('a', 'b')": @"under_score:a with_more:b",
+        @"m['under_score:with_more']('a', 'b')": @"under_score:a with_more:b",
+        @"FJSTestSelectorClass['class_under:']('a')": @"class_under:a",
+        
+        // A little of both.
+        @"c['joinString:withString_']('a', 'b')": @"a-b",
+        
+        @"typeof m['not_there:']": @"undefined",
+    };
     
-    df = [runtime evaluateScript:@"c.ƒ({float: 10, addDouble: 12})"];
+    for (NSString *script in expected) {
+        XCTAssertEqualObjects([[runtime evaluateScript:script] toObject], expected[script], @"%@", script);
+    }
     
-    XCTAssert(df);
-    XCTAssert(FJSEqualFloats([df toDouble], 2));
+    [runtime evaluateScript:@"c = null; m = null;"];
+    [runtime shutdown];
+}
+
+- (void)testLabeledArguments {
     
-    [runtime evaluateScript:@"c = null;"];
+    FJSRuntime *runtime = [[FJSRuntime alloc] init];
     
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        XCTFail(@"%@", exception);
+    }];
+    
+    [runtime evaluateScript:@"var c = FJSTestClass.new(); var m = FJSTestSelectorClass.new(); var d = NSMutableDictionary.new(); var a = NSMutableArray.new();"];
+    
+    NSDictionary *expected = @{
+        // There isn't a setObject: or a joinString:, so these only work with the rest of the selector. Twice, for the cached symbols.
+        @"d.setObject('v', {forKey: 'k'}); d.setObject('v2', {forKey: 'k2'}); d.objectForKey('k') + d.objectForKey('k2')": @"vv2",
+        @"c.joinString('a', {withString: 'b'})": @"a-b",
+        @"c.joinString(null, {withString: undefined})": @"(null)-(null)",
+        @"c['joinString']('a', {'withString': 'b'})": @"a-b",
+        @"var k = 'withString'; c.joinString('a', {[k]: 'b'})": @"a-b",
+        @"typeof c.joinString": @"function",
+        @"String('joinString' in c)": @"true",
+        
+        @"String(c.addDouble(120, {float: 4.5}))": @"124.5",
+        @"String(c.float(10, {addDouble: 12}))": @"2", // d - f, and not the other way around.
+        
+        // Things on the prototype aren't part of the selector.
+        @"Object.prototype.extra = 1; var s = c.joinString('a', {withString: 'b'}); delete Object.prototype.extra; s": @"a-b",
+        
+        // Class methods.
+        @"FJSTestClass.classJoinString('a', {withString: 'b'})": @"a+b",
+        @"String(NSColor.colorWithRed(1, {green: 0.5, blue: 0, alpha: 1}).greenComponent())": @"0.5",
+        
+        // More than one method starts with load, and one of them is load:
+        @"m.load('a')": @"load:a",
+        @"m.load('a', {from: 'b'})": @"load:a from:b",
+        @"m.load('a', {from: 'b', into: 'c'})": @"load:a from:b into:c",
+        @"m.load('a', {options: {from: 'z'}})": @"load:a options:z",
+        
+        // If the arguments work as they are, then that's what gets called.
+        @"m.load_options('a', {from: 'z'})": @"load:a options:z",
+        @"m.loadOptions('a', {from: 'z'})": @"load:a options:z",
+        
+        // title doesn't take any arguments, but title:style: does.
+        @"m.title()": @"title",
+        @"m.title('a', {style: 'b'})": @"title:a style:b",
+        
+        // Underscores, inFJSRuntime: shadows, and things which aren't objects.
+        @"m.under('a', {score: 'b'})": @"wrong method",
+        @"m.snake_case('a', {with_more: 'b'})": @"snake_case:a with_more:b",
+        @"c.shadowJoin('a', {with: 'b'})": @"a~b",
+        @"c.preferShadow(1, {with: 2})": @"shadow",
+        @"m.numbers(3, {and: 4.5, range: NSMakeRange(1, 2)})": @"3 4.5 {1, 2}",
+        @"m.call(1, {block: null})": @"no block",
+        
+        // Collections answer valueForKey: for just about anything, whether they're empty or not.
+        @"a.insertObject('one', {atIndex: 0}); a.insertObject('zero', {atIndex: 0}); a.componentsJoinedByString(',')": @"zero,one",
+        @"var a2 = NSMutableArray.new(); a2.addObject(NSDictionary.dictionary()); a2.insertObject('x', {atIndex: 0}); a2.objectAtIndex(0)": @"x",
+        @"NSUserDefaults.new().setObject.toString()": @"setObject",
+    };
+    
+    for (NSString *script in expected) {
+        NSString *result = [[runtime evaluateScript:script] toObject];
+        XCTAssertEqualObjects(result, expected[script], @"%@", script);
+    }
+    
+    [runtime evaluateScript:@"c = null; m = null; d = null; a = null; a2 = null; s = null;"];
+    [runtime shutdown];
+}
+
+// Things that aren't there still aren't there, and things which are don't get hidden.
+- (void)testLabeledArgumentsDontHideValues {
+    
+    FJSRuntime *runtime = [[FJSRuntime alloc] init];
+    
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        XCTFail(@"%@", exception);
+    }];
+    
+    runtime[@"d"]      = @{@"setObject": @"stored", @"name": @"n"};
+    runtime[@"people"] = @[@{@"insertObject": @"stored", @"name": @"n"}];
+    
+    [runtime evaluateScript:@"var c = FJSTestClass.new(); var m = FJSTestSelectorClass.new();"];
+    
+    for (NSString *script in @[
+        @"d.setObject == 'stored'",
+        @"d.missing === null",
+        @"people.insertObject.objectAtIndex(0) == 'stored'",
+        @"people.name.objectAtIndex(0) == 'n'",
+        @"m.emptyIvar === null",
+        @"typeof c.notAMethodAtAll === 'undefined'",
+        @"typeof c.joinStrin === 'undefined'",
+        @"typeof FJSTestClass.joinString === 'undefined'", // It's an instance method.
+        @"typeof c.classJoinString === 'undefined'",       // And this one is a class method.
+    ]) {
+        XCTAssert([[runtime evaluateScript:script] toBOOL], @"%@", script);
+    }
+    
+    [runtime evaluateScript:@"c = null; m = null; d = null; people = null;"];
+    [runtime shutdown];
+}
+
+- (void)testLabeledArgumentExceptions {
+    
+    FJSRuntime *runtime = [[FJSRuntime alloc] init];
+    
+    __block NSString *reported = nil;
+    [runtime setExceptionHandler:^(FJSRuntime * _Nonnull rt, NSException * _Nonnull exception) {
+        reported = [exception reason];
+    }];
+    
+    [runtime evaluateScript:@"var c = FJSTestClass.new(); var m = FJSTestSelectorClass.new(); function caught(f) { try { f(); return 'nothing'; } catch (e) { return e.message; } }"];
+    
+    NSDictionary *expected = @{
+        @"c.joinString('a', {withStrin: 'b'})": @"does not have a method named joinString:withStrin:",
+        @"c.joinString('a', {withString: 'b', extra: 1})": @"does not have a method named joinString:withString:extra:",
+        @"c.joinString('a', {})": @"could not find any selector parts",
+        @"c.joinString('a', {'withString:': 'b'})": @"adds the colons",
+        @"c.joinString()": @"The rest of the selector goes in an object",
+        @"c.joinString('a')": @"The rest of the selector goes in an object",
+        @"c.joinString('a', 'b')": @"The rest of the selector goes in an object",
+        @"c.joinString('a', ['b'])": @"The rest of the selector goes in an object",
+        @"c.joinString('a', null)": @"The rest of the selector goes in an object",
+        @"c.joinString('a', NSDictionary.dictionary())": @"The rest of the selector goes in an object",
+        @"c.joinString('a', new Proxy({}, {ownKeys() { throw new Error('keys boom'); }}))": @"keys boom",
+        @"c.joinString('a', 'b', {withString: 'c'})": @"The rest of the selector goes in an object",
+        @"c.joinString('a', {get withString() { throw new Error('boom'); }})": @"boom",
+        @"var f = c.joinString; f('a', {withString: 'b'})": @"needs to be called on an Objective-C object",
+    };
+    
+    for (NSString *script in expected) {
+        NSString *message = [[runtime evaluateScript:[NSString stringWithFormat:@"caught(function() { %@ })", script]] toObject];
+        XCTAssert([message containsString:expected[script]], @"%@ gave us '%@'", script, message);
+        XCTAssertNil(reported, @"%@", script);
+    }
+    
+    // There's a load:, so this is the same mistake it's always been.
+    [runtime evaluateScript:@"m.load('a', {nope: 'b'})"];
+    XCTAssert([reported containsString:@"load: requires 1 argument, but JavaScript passed 2 arguments"], @"%@", reported);
+    
+    [runtime evaluateScript:@"c = null; m = null;"];
+    [runtime shutdown];
+}
+
+- (void)testLabeledArgumentsAreProtected {
+    
+    BOOL wasSynchronous = [FJSRuntime useSynchronousGarbageCollectForDebugging];
+    [FJSRuntime setUseSynchronousGarbageCollectForDebugging:YES];
+    
+    FJSRuntime *runtime = [[FJSRuntime alloc] init];
+    __weak FJSRuntime *weakRuntime = runtime;
+    
+    runtime[@"collectGarbage"] = ^{
+        [weakRuntime garbageCollect];
+    };
+    
+    // Nothing but the call is holding on to what these getters return.
+    FJSValue *v = [runtime evaluateScript:
+        @"function make(k) { return {key: k}; }\n"
+        @"function junk() { var a = []; for (var i = 0; i < 20000; i++) { a.push({key: 'junk'}); } return a.length; }\n"
+        @"var m = FJSTestSelectorClass.new();\n"
+        @"m.joinA(make('a'), {get b() { return make('b'); }, get c() { return make('c'); }, get d() { return make('d'); }, get end() { collectGarbage(); junk(); return 1; }});"];
+    
+    XCTAssertEqualObjects([v toObject], @"a,b,c,d");
+    
+    [runtime evaluateScript:@"m = null;"];
     [runtime shutdown];
     
-    
+    [FJSRuntime setUseSynchronousGarbageCollectForDebugging:wasSynchronous];
 }
 
 - (void)testObjectForKeyedSubscriptStuff {

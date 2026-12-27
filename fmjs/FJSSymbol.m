@@ -51,6 +51,7 @@
     sym->_formatArgument = _formatArgument;
     sym->_isPrintfFormat = _isPrintfFormat;
     sym->_isClassMethod = _isClassMethod;
+    sym->_isSelectorFirstPart = _isSelectorFirstPart;
     sym->_isCFType = _isCFType;
     sym->_cfTypeReturnsRetained = _cfTypeReturnsRetained;
     
@@ -382,6 +383,57 @@ static NSDictionary<NSString*, id> *FJSCollapsedSelectorMapForClass(Class c, BOO
     }
 }
 
+// The names which come before the first colon, for every method on the class (and its superclasses) that takes two or more arguments from JavaScript.
+// setObject:forKey: -> setObject. The sets are built once per class and cached.
+static NSSet<NSString*> *FJSSelectorFirstPartsForClass(Class c, BOOL isClassMethod) {
+    
+    static NSMapTable *instanceSets;
+    static NSMapTable *classSets;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instanceSets = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
+        classSets    = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    
+    NSMapTable *sets = isClassMethod ? classSets : instanceSets;
+    
+    @synchronized (sets) {
+        
+        NSSet *set = [sets objectForKey:c];
+        if (set) {
+            return set;
+        }
+        
+        NSMutableSet *newSet = [NSMutableSet set];
+        
+        for (Class k = c; k; k = class_getSuperclass(k)) {
+            
+            unsigned int methodCount = 0;
+            Method *methods = class_copyMethodList(isClassMethod ? object_getClass(k) : k, &methodCount);
+            
+            for (unsigned int idx = 0; idx < methodCount; idx++) {
+                
+                NSString *selectorName = NSStringFromSelector(method_getName(methods[idx]));
+                if ([selectorName hasSuffix:@":inFJSRuntime:"]) {
+                    selectorName = [selectorName substringToIndex:[selectorName length] - [@"inFJSRuntime:" length]];
+                }
+                
+                // "setObject:forKey:" splits into @[@"setObject", @"forKey", @""].
+                NSArray<NSString*> *parts = [selectorName componentsSeparatedByString:@":"];
+                if ([parts count] > 2 && [parts[0] length]) {
+                    [newSet addObject:parts[0]];
+                }
+            }
+            
+            free(methods);
+        }
+        
+        [sets setObject:newSet forKey:c];
+        
+        return newSet;
+    }
+}
+
 // Is this argument a printf style format? The runtime doesn't know about these, but bridgesupport does.
 static BOOL FJSIsPrintfFormat(Class c, SEL selector, BOOL isClassMethod, NSInteger index) {
     
@@ -441,22 +493,40 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
 }
 
 - (FJSSymbol*)methodNamed:(NSString*)methodName isClass:(BOOL)isClassMethod {
-    return [self methodNamed:methodName isClass:isClassMethod allowCollapsedLookup:YES];
+    
+    // foo['under_score:'](1) is already a selector, so any underscores belong there. If that doesn't work out, it might be a mix of the two (foo:bar_).
+    if ([methodName rangeOfString:@":"].location != NSNotFound) {
+        
+        NSString *selectorName = [methodName hasSuffix:@":"] ? methodName : [methodName stringByAppendingString:@":"];
+        FJSSymbol *symbol = [self methodNamed:selectorName isClass:isClassMethod isSelectorName:YES allowCollapsedLookup:NO];
+        if (symbol) {
+            return symbol;
+        }
+    }
+    
+    return [self methodNamed:methodName isClass:isClassMethod isSelectorName:NO allowCollapsedLookup:YES];
 }
 
-- (FJSSymbol*)methodNamed:(NSString*)methodName isClass:(BOOL)isClassMethod allowCollapsedLookup:(BOOL)allowCollapsedLookup {
-
-    NSString *originalMethodName = methodName;
-
-    methodName = [methodName stringByReplacingOccurrencesOfString:@"_" withString:@":"];
-
-    NSString *methodNameWithArgAdded = [methodName stringByAppendingString:@":"];
-    NSString *inFJSRuntimeNA, *inFJSRuntimeA;
-    [self methodNamesForInFJSRuntime:methodName getNoArgs:&inFJSRuntimeNA getWithArgs:&inFJSRuntimeA];
+- (FJSSymbol*)methodNamed:(NSString*)methodName isClass:(BOOL)isClassMethod isSelectorName:(BOOL)isSelectorName allowCollapsedLookup:(BOOL)allowCollapsedLookup {
 
     assert([[self symbolType] isEqualToString:@"class"]);
     
-    NSArray *methodLookupOrder = @[inFJSRuntimeNA, inFJSRuntimeA, methodName, methodNameWithArgAdded];
+    NSString *originalMethodName = methodName;
+    NSArray *methodLookupOrder   = nil;
+    
+    if (isSelectorName) {
+        // foo:bar: -> foo:bar:inFJSRuntime:
+        methodLookupOrder = @[[methodName stringByAppendingString:@"inFJSRuntime:"], methodName];
+    }
+    else {
+        methodName = [methodName stringByReplacingOccurrencesOfString:@"_" withString:@":"];
+        
+        NSString *methodNameWithArgAdded = [methodName stringByAppendingString:@":"];
+        NSString *inFJSRuntimeNA, *inFJSRuntimeA;
+        [self methodNamesForInFJSRuntime:methodName getNoArgs:&inFJSRuntimeNA getWithArgs:&inFJSRuntimeA];
+        
+        methodLookupOrder = @[inFJSRuntimeNA, inFJSRuntimeA, methodName, methodNameWithArgAdded];
+    }
     
     // Figure out which of these the class really implements before looking at symbols we already know about. Otherwise a
     // cached (or a superclass's) foo: would be picked for foo() even when there's a foo, depending on what was called first.
@@ -485,7 +555,7 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
         FJSSymbol *superClassSymbol = [FJSSymbol symbolForName:superClassName];
         if (superClassSymbol) {
             // No collapsed lookup here: an exact match on our own class (checked below) has to win over a collapsed match on a superclass.
-            FJSSymbol *methodSymbol = [superClassSymbol methodNamed:methodName isClass:isClassMethod allowCollapsedLookup:NO];
+            FJSSymbol *methodSymbol = [superClassSymbol methodNamed:methodName isClass:isClassMethod isSelectorName:isSelectorName allowCollapsedLookup:NO];
             if (methodSymbol) {
                 return methodSymbol;
             }
@@ -555,7 +625,7 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
         id lookupName = FJSCollapsedSelectorMapForClass(c, isClassMethod)[originalMethodName];
         if ([lookupName isKindOfClass:[NSString class]]) {
             // Look the real selector up the normal way, so bridge support types and inFJSRuntime: variants are used.
-            return [self methodNamed:lookupName isClass:isClassMethod allowCollapsedLookup:NO];
+            return [self methodNamed:lookupName isClass:isClassMethod isSelectorName:NO allowCollapsedLookup:NO];
         }
     }
 
@@ -652,6 +722,59 @@ static NSString *FJSNamedStructType(NSString *type, Class c, SEL selector, BOOL 
     @synchronized ([FJSSymbolManager sharedManager]) {
         return [self lockedSymbolForName:name inObject:object];
     }
+}
+
++ (nullable FJSSymbol*)symbolForSelectorName:(NSString*)selectorName inObject:(id)object {
+    
+    FMAssert([selectorName hasSuffix:@":"]);
+    
+    @synchronized ([FJSSymbolManager sharedManager]) {
+        FJSSymbol *classSymbol = [self symbolForName:NSStringFromClass([object class]) inObject:nil];
+        return [classSymbol methodNamed:selectorName isClass:(object == [object class]) isSelectorName:YES allowCollapsedLookup:NO];
+    }
+}
+
++ (nullable FJSSymbol*)symbolForSelectorFirstPart:(NSString*)name inObject:(id)object {
+    
+    BOOL isClassMethod = object == [object class];
+    
+    if (![FJSSelectorFirstPartsForClass([object class], isClassMethod) containsObject:name]) {
+        return nil;
+    }
+    
+    FJSSymbol *symbol = [FJSSymbol new];
+    [symbol setName:name];
+    [symbol setSymbolType:@"method"];
+    [symbol setIsClassMethod:isClassMethod];
+    [symbol setIsSelectorFirstPart:YES];
+    
+    return symbol;
+}
+
+- (nullable NSString*)selectorFirstPart {
+    
+    if (_isSelectorFirstPart) {
+        return _name;
+    }
+    
+    if (![_symbolType isEqualToString:@"method"]) {
+        return nil;
+    }
+    
+    // foo, foo:, fooInFJSRuntime:, and foo:inFJSRuntime: are all foo.
+    NSString *firstPart = _name;
+    for (NSString *suffix in @[@"InFJSRuntime:", @"inFJSRuntime:"]) {
+        if ([firstPart hasSuffix:suffix]) {
+            firstPart = [firstPart substringToIndex:[firstPart length] - [suffix length]];
+            break;
+        }
+    }
+    
+    if ([firstPart hasSuffix:@":"]) {
+        firstPart = [firstPart substringToIndex:[firstPart length] - 1];
+    }
+    
+    return [firstPart length] && [firstPart rangeOfString:@":"].location == NSNotFound ? firstPart : nil;
 }
 
 + (nullable FJSSymbol*)lockedSymbolForName:(NSString*)name inObject:(nullable id)object {

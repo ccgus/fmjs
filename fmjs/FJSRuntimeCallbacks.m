@@ -19,7 +19,6 @@ static bool FJS_hasInstance(JSContextRef ctx, JSObjectRef constructor, JSValueRe
 
 static JSValueRef FJSPrototypeForOBJCInstance(JSContextRef ctx, id instance, NSString *name);
 static JSValueRef FJSToString(JSContextRef ctx, JSObjectRef function, JSObjectRef object, size_t argumentCount, const JSValueRef arguments[], JSValueRef* exception);
-static NSString * const FJSDynamicObjCMethodName = @"ƒ";
 
 // Is this an array style lookup (foo[12]) on something with a count? If so, index gets set to NSNotFound when it's out of bounds.
 // objectAtIndexedSubscript: throws for those, and an Objective-C exception can't be allowed to unwind through JavaScriptCore.
@@ -51,6 +50,90 @@ static void FJSSetJSException(JSContextRef ctx, JSValueRef *exception, NSString 
 
 static void FJSSetJSExceptionFromNSException(JSContextRef ctx, JSValueRef *exception, NSException *e) {
     FJSSetJSException(ctx, exception, [NSString stringWithFormat:@"%@ %@", [e name], [e reason]]);
+}
+
+// JSObjectCopyPropertyNames includes whatever is enumerable on the prototypes, and doesn't say when a Proxy throws. Object.keys() does the right thing for both.
+static NSArray<NSString *> *FJSOwnPropertyNames(JSContextRef ctx, JSObjectRef object, JSValueRef *exception) {
+    
+    JSStringRef objectKey = JSStringCreateWithUTF8CString("Object");
+    JSStringRef keysKey   = JSStringCreateWithUTF8CString("keys");
+    JSStringRef lengthKey = JSStringCreateWithUTF8CString("length");
+    
+    NSMutableArray *names = nil;
+    
+    JSValueRef constructor = JSObjectGetProperty(ctx, JSContextGetGlobalObject(ctx), objectKey, exception);
+    JSObjectRef constructorObject = !*exception ? JSValueToObject(ctx, constructor, exception) : NULL;
+    JSValueRef keysFunction = constructorObject ? JSObjectGetProperty(ctx, constructorObject, keysKey, exception) : NULL;
+    JSObjectRef keysFunctionObject = keysFunction && !*exception ? JSValueToObject(ctx, keysFunction, exception) : NULL;
+    
+    JSValueRef arguments[] = { object };
+    JSValueRef keys = keysFunctionObject ? JSObjectCallAsFunction(ctx, keysFunctionObject, constructorObject, 1, arguments, exception) : NULL;
+    JSObjectRef keysArray = keys && !*exception ? JSValueToObject(ctx, keys, exception) : NULL;
+    
+    if (keysArray) {
+        
+        names = [NSMutableArray array];
+        double length = JSValueToNumber(ctx, JSObjectGetProperty(ctx, keysArray, lengthKey, NULL), NULL);
+        
+        for (unsigned int idx = 0; idx < length; idx++) {
+            JSStringRef name = JSValueToStringCopy(ctx, JSObjectGetPropertyAtIndex(ctx, keysArray, idx, NULL), NULL);
+            if (name) {
+                [names addObject:(NSString *)CFBridgingRelease(JSStringCopyCFString(kCFAllocatorDefault, name))];
+                JSStringRelease(name);
+            }
+        }
+    }
+    
+    JSStringRelease(objectKey);
+    JSStringRelease(keysKey);
+    JSStringRelease(lengthKey);
+    
+    return names;
+}
+
+// {forKey: 'k'}, and not something like an array, a function, or an Objective-C object.
+static BOOL FJSIsPlainJSObject(FJSValue *value) {
+    
+    if (![value isJSNative]) {
+        return NO;
+    }
+    
+    JSContextRef ctx = [[value runtime] contextRef];
+    JSValueRef ref   = [value JSValueRef];
+    
+    return ref && JSValueIsObject(ctx, ref) && !JSValueIsArray(ctx, ref) && ![value isJSFunction];
+}
+
+static BOOL FJSIsCollection(id object) {
+    return [object isKindOfClass:[NSArray class]] || [object isKindOfClass:[NSSet class]] || [object isKindOfClass:[NSOrderedSet class]];
+}
+
+// Dictionaries and NSUserDefaults return nil from valueForKey: for keys they've never heard of, and collections return a collection with nothing useful in it.
+// So was there really something there, or was it just being polite?
+static BOOL FJSKeyWasFound(id object, NSString *key, id value) {
+    
+    if (value && FJSIsCollection(object) && FJSIsCollection(value)) {
+        for (id item in value) {
+            if (item != [NSNull null]) {
+                return YES;
+            }
+        }
+        return NO;
+    }
+    
+    if (value) {
+        return YES;
+    }
+    
+    // It could be an instance variable which happens to be nil.
+    NSString *capitalizedKey = [key length] ? [[[key substringToIndex:1] uppercaseString] stringByAppendingString:[key substringFromIndex:1]] : key;
+    for (NSString *name in @[key, [@"_" stringByAppendingString:key], [@"is" stringByAppendingString:capitalizedKey], [@"_is" stringByAppendingString:capitalizedKey]]) {
+        if (class_getInstanceVariable([object class], [name UTF8String])) {
+            return YES;
+        }
+    }
+    
+    return NO;
 }
 
 @implementation FJSRuntime (JSCallbacks)
@@ -134,10 +217,6 @@ static void FJSSetJSExceptionFromNSException(JSContextRef ctx, JSValueRef *excep
             return YES;
         }
         
-        if ([propertyName isEqualToString:FJSDynamicObjCMethodName]) {
-            return YES;
-        }
-        
         if ([propertyName isEqualToString:@"toJSON"]) {
             
             id instance = [objectValue instance];
@@ -168,6 +247,10 @@ static void FJSSetJSExceptionFromNSException(JSContextRef ctx, JSValueRef *excep
             } @catch (NSException *exception) {
                 ;// pass
             }
+            
+            if ([FJSSymbol symbolForSelectorFirstPart:propertyName inObject:[objectValue instance]]) {
+                return YES;
+            }
         }
     }
     
@@ -176,6 +259,10 @@ static void FJSSetJSExceptionFromNSException(JSContextRef ctx, JSValueRef *excep
         FJSSymbol *symbol = [FJSSymbol symbolForName:propertyName inObject:[objectValue rtClass]];
         
         if (symbol) {
+            return YES;
+        }
+        
+        if ([FJSSymbol symbolForSelectorFirstPart:propertyName inObject:[objectValue rtClass]]) {
             return YES;
         }
         
@@ -501,16 +588,6 @@ static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObje
         return toJSONFunction;
     }
     
-    if ([propertyName isEqualToString:FJSDynamicObjCMethodName] && [valueFromJSObject isInstance] && ![FJSSymbol symbolForName:propertyName inObject:[valueFromJSObject instance]]) {
-        FJSSymbol *sym = [FJSSymbol new];
-        [sym setName:FJSDynamicObjCMethodName];
-        [sym setSymbolType:@"method"];
-        
-        FJSValue *value = [FJSValue valueWithSymbol:sym inRuntime:self];
-        
-        return [self newJSValueForWrapper:value];
-    }
-    
     // FIXME: package this up in FJSValue, or maybe some other function?
     // Hey, let's look for keyed subscripts!
     if ([valueFromJSObject isInstance]) {
@@ -674,9 +751,16 @@ static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObje
         }
     }
     
+    // d.setObject('v', {forKey: 'k'}). There isn't a method named setObject, but there's at least one that starts with it.
+    FJSSymbol *firstPartSymbol = objectLookup ? [FJSSymbol symbolForSelectorFirstPart:propertyName inObject:objectLookup] : nil;
+    
     if ([valueFromJSObject isInstance]) {
         @try {
             id object = [[valueFromJSObject instance] valueForKey:propertyName];
+            
+            if (firstPartSymbol && !FJSKeyWasFound([valueFromJSObject instance], propertyName, object)) {
+                return [self newJSValueForWrapper:[FJSValue valueWithSymbol:firstPartSymbol inRuntime:self]];
+            }
             
             FJSValue *value = [FJSValue valueWithInstance:(__bridge CFTypeRef _Nonnull)(object) inRuntime:self];
             
@@ -685,6 +769,10 @@ static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObje
         } @catch (NSException *exception) {
             ;
         }
+    }
+    
+    if (firstPartSymbol) {
+        return [self newJSValueForWrapper:[FJSValue valueWithSymbol:firstPartSymbol inRuntime:self]];
     }
     
     // Hey gus, if we want to be able to extend nsobjects, we need to do this:
@@ -867,8 +955,13 @@ static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObje
 
 /*
  
- Support for calling a method `- (void)foo:(int)x bar:(NSString*)b;` like so:
- instance.ƒ({foo: 120, bar: 'abc'})"
+ Support for giving the first argument on its own, and the rest of the selector in an object after it:
+ dictionary.setObject('v', {forKey: 'k'})
+ NSColor.colorWithRed(1, {green: 0, blue: 0, alpha: 1})
+ 
+ A method which takes the arguments as they are always wins. So if there's a foo:bar:, then foo_bar(1, {a: 2}) passes along the object.
+ 
+ Keys can't repeat, so selectors like foo:bar:bar: need to be called another way.
  
  ECMAScript says the keys will stay in order if they are strings:
  <https://tc39.es/ecma262/#sec-ordinaryownpropertykeys>
@@ -884,51 +977,125 @@ static JSValueRef FJSArrayUnshift(JSContextRef ctx, JSObjectRef function, JSObje
  4. For each own property key propertyKey of obj such that propertyKey is a Symbol, in ascending chronological order of property creation, do
     a. Append propertyKey to keys.
  5. Return keys.
-
+ 
  */
-- (JSValueRef)invokeDynamicObjCMethodOnObject:(FJSValue*)object withArguments:(NSArray*)args exception:(JSValueRef *)exception {
+- (BOOL)function:(FJSValue*)function onObject:(FJSValue*)object takesLabeledArguments:(NSArray*)args {
     
-    if (![object isInstance] || [args count] != 1) {
-        NSString *reason = @"objc() expects one object argument and must be called on an Objective-C instance.";
-        [self reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
-        return JSValueMakeUndefined([self contextRef]);
+    FJSSymbol *symbol = [function symbol];
+    
+    if ([symbol isSelectorFirstPart]) {
+        return YES; // It can't be called any other way.
     }
     
-    FJSValue *methodDescription = [args firstObject];
-    NSArray *argumentNames = [methodDescription propertyNames];
-    
-    if (![argumentNames count]) {
-        NSString *reason = @"objc() could not find any selector parts in its argument.";
-        [self reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
-        return JSValueMakeUndefined([self contextRef]);
+    // Methods that selectorFirstPart is good for take one argument at most, so two of them would be an error otherwise.
+    if ([args count] != 2 || ![symbol selectorFirstPart] || !FJSIsPlainJSObject([args lastObject])) {
+        return NO;
     }
     
-    NSMutableString *methodName = [NSMutableString string];
-    NSMutableArray *methodArguments = [NSMutableArray arrayWithCapacity:[argumentNames count]];
+    id target = [object isInstance] || [object isClass] ? [object instance] : nil;
+    
+    // The number of arguments isn't checked for methods without any, so whoever implements this could be expecting them.
+    return target && ([[symbol arguments] count] || ![target respondsToSelector:@selector(doFJSFunction:inRuntime:withValues:returning:)]);
+}
+
+- (JSValueRef)invokeLabeledFunction:(FJSValue*)function onObject:(FJSValue*)object withArguments:(NSArray*)args exception:(JSValueRef *)exception {
+    
+    JSContextRef ctx    = [self contextRef];
+    FJSSymbol *symbol   = [function symbol];
+    NSString *firstPart = [symbol selectorFirstPart];
+    
+    if (!([object isInstance] || [object isClass]) || ![object instance]) {
+        // var f = d.setObject; f('v', {forKey: 'k'});
+        FJSSetJSException(ctx, exception, [NSString stringWithFormat:@"%@() needs to be called on an Objective-C object or class.", firstPart]);
+        return JSValueMakeUndefined(ctx);
+    }
+    
+    if ([args count] != 2 || !FJSIsPlainJSObject([args lastObject])) {
+        FJSSetJSException(ctx, exception, [NSString stringWithFormat:@"%@ does not have a method named %@ which can be called this way. The rest of the selector goes in an object after the first argument: foo.setObject('v', {forKey: 'k'})", NSStringFromClass([[object instance] class]), firstPart]);
+        return JSValueMakeUndefined(ctx);
+    }
+    
+    return [self invokeMethodOnObject:object firstPart:firstPart firstArgument:[args firstObject] labeledArguments:[args lastObject] otherwiseFunction:[symbol isSelectorFirstPart] ? nil : function exception:exception];
+}
+
+// The selector is firstPart followed by the keys in labeledArguments. If there isn't a method for it then function is called with the arguments as they are, or it's an exception if there's no function.
+- (JSValueRef)invokeMethodOnObject:(FJSValue*)object firstPart:(NSString*)firstPart firstArgument:(FJSValue*)firstArgument labeledArguments:(FJSValue*)labeledArguments otherwiseFunction:(nullable FJSValue*)function exception:(JSValueRef *)exception {
+    
+    JSContextRef ctx              = [self contextRef];
+    id target                     = [object instance];
+    JSObjectRef descriptionObject = JSValueToObject(ctx, [labeledArguments JSValueRef], NULL);
+    JSValueRef jsException        = NULL;
+    NSArray *argumentNames        = FJSOwnPropertyNames(ctx, descriptionObject, &jsException);
+    
+    if (jsException) {
+        if (exception) {
+            *exception = jsException;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+    
+    NSString *reason            = [argumentNames count] ? nil : [NSString stringWithFormat:@"%@() could not find any selector parts in its argument.", firstPart];
+    NSMutableString *methodName = [NSMutableString stringWithFormat:@"%@:", firstPart];
     
     for (NSString *argumentName in argumentNames) {
-        [methodName appendFormat:@"%@:", argumentName];
         
-        FJSValue *argumentValue = [methodDescription objectForKeyedSubscript:argumentName];
-        if (!argumentValue) {
-            NSString *reason = [NSString stringWithFormat:@"objc() could not read argument named %@.", argumentName];
-            [self reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
-            return JSValueMakeUndefined([self contextRef]);
+        if ([argumentName rangeOfString:@":"].location != NSNotFound) {
+            reason = [NSString stringWithFormat:@"%@() adds the colons to the selector, so '%@' can't have any.", firstPart, argumentName];
+            break;
         }
         
-        [methodArguments addObject:argumentValue];
+        [methodName appendFormat:@"%@:", argumentName];
     }
     
-    FJSSymbol *symbol = [FJSSymbol symbolForName:methodName inObject:[object instance]];
+    FJSSymbol *symbol = reason ? nil : [FJSSymbol symbolForSelectorName:methodName inObject:target];
+    
+    if (!symbol && function) {
+        return [self invokeFunction:function onObject:object withArguments:@[firstArgument, labeledArguments] exception:exception];
+    }
+    
     if (!symbol) {
-        NSString *reason = [NSString stringWithFormat:@"objc() could not find Objective-C method %@ on %@.", methodName, [object instance]];
-        [self reportNSException:[NSException exceptionWithName:FMJavaScriptExceptionName reason:reason userInfo:nil]];
-        return JSValueMakeUndefined([self contextRef]);
+        FJSSetJSException(ctx, exception, reason ? reason : [NSString stringWithFormat:@"%@ does not have a method named %@.", NSStringFromClass([target class]), methodName]);
+        return JSValueMakeUndefined(ctx);
     }
     
-    FJSValue *function = [FJSValue valueWithSymbol:symbol inRuntime:self];
+    // A getter can hand us something that nobody else is holding on to, and the garbage collector can't see into an NSArray (or malloced memory).
+    NSMutableArray *methodArguments = [NSMutableArray arrayWithCapacity:[argumentNames count] + 1];
+    JSValueRef *protectedValues     = calloc([argumentNames count], sizeof(JSValueRef));
+    size_t protectedCount           = 0;
     
-    return [self invokeFunction:function onObject:object withArguments:methodArguments exception:exception];
+    [methodArguments addObject:firstArgument]; // JavaScriptCore is holding on to this one.
+    
+    @try {
+        
+        for (NSString *argumentName in argumentNames) {
+            
+            JSStringRef jsName       = JSStringCreateWithCFString((__bridge CFStringRef)argumentName);
+            JSValueRef argumentValue = JSObjectGetProperty(ctx, descriptionObject, jsName, &jsException);
+            JSStringRelease(jsName);
+            
+            if (jsException) {
+                if (exception) {
+                    *exception = jsException;
+                }
+                return JSValueMakeUndefined(ctx);
+            }
+            
+            JSValueProtect(ctx, argumentValue);
+            protectedValues[protectedCount++] = argumentValue;
+            
+            [methodArguments addObject:[FJSValue valueWithJSValueRef:argumentValue inRuntime:self]];
+        }
+        
+        FJSValue *method = [FJSValue valueWithSymbol:symbol inRuntime:self];
+        
+        return [self invokeFunction:method onObject:object withArguments:methodArguments exception:exception];
+    }
+    @finally {
+        for (size_t idx = 0; idx < protectedCount; idx++) {
+            JSValueUnprotect(ctx, protectedValues[idx]);
+        }
+        free(protectedValues);
+    }
 }
 
 - (JSValueRef)convertObject:(FJSValue*)valueObject toType:(JSType)type exception:(JSValueRef*)exception {
@@ -1158,8 +1325,8 @@ static JSValueRef FJS_callAsFunction(JSContextRef context, JSObjectRef functionJ
         [args addObject:arg];
     }
     
-    if ([[[functionToCall symbol] name] isEqualToString:FJSDynamicObjCMethodName]) {
-        return [runtime invokeDynamicObjCMethodOnObject:objectToCall withArguments:args exception:exception];
+    if ([runtime function:functionToCall onObject:objectToCall takesLabeledArguments:args]) {
+        return [runtime invokeLabeledFunction:functionToCall onObject:objectToCall withArguments:args exception:exception];
     }
     
     if (!([functionToCall isCFunction] || [functionToCall isClassMethod] || [functionToCall isInstanceMethod] || [functionToCall isBlock])) {

@@ -75,7 +75,7 @@
 
 - (CGFloat)calculatedHeightForWidth:(CGFloat)width {
     
-    if (_textHeight > 1 && _textHeightWidth == width) {
+    if (_textHeight > 1 && fabs(_textHeightWidth - width) < 0.5) {
         return _textHeight;
     }
     

@@ -11,6 +11,8 @@
 @interface FJSConsoleEntryViewController ()
 
 @property (assign) CGFloat textHeight;
+@property (assign) CGFloat textHeightWidth; // The width textHeight was calculated for.
+@property (assign) CGFloat messageFieldInset; // How much narrower the message field is than our view.
 @end
 
 @implementation FJSConsoleEntryViewController
@@ -18,6 +20,11 @@
 - (void)viewDidLoad {
     
     [super viewDidLoad];
+    
+    // The table view sets our frame. Without this, there's nothing to keep the view from collapsing.
+    [[self view] setTranslatesAutoresizingMaskIntoConstraints:YES];
+    
+    _messageFieldInset = NSWidth([[self view] frame]) - NSWidth([_messageField frame]);
     
     if (_messageString) {
         [_messageField setStringValue:_messageString];
@@ -66,18 +73,24 @@
     [_messageField setTextColor:textColor];
 }
 
-- (CGFloat)calculatedHeight {
+- (CGFloat)calculatedHeightForWidth:(CGFloat)width {
     
-    if (_textHeight > 1) {
+    if (_textHeight > 1 && _textHeightWidth == width) {
         return _textHeight;
     }
+    
+    _textHeightWidth = width;
     
     if (![_messageString length]) {
         _textHeight = 2;
         return _textHeight;
     }
     
-    _textHeight = [_messageString sizeWithAttributes:[[_messageField attributedStringValue] attributesAtIndex:0 effectiveRange:nil]].height;
+    [self view]; // We need the message field to measure with, and it's not there until the view is loaded.
+    
+    CGFloat fieldWidth = MAX(width - _messageFieldInset, 1);
+    
+    _textHeight = ceil([[_messageField cell] cellSizeForBounds:NSMakeRect(0, 0, fieldWidth, CGFLOAT_MAX)].height);
     
     _textHeight += 6;
     

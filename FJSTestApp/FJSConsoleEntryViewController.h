@@ -27,7 +27,7 @@ typedef NS_ENUM(NSUInteger, FJSConsoleEntryType) {
 @property (weak) IBOutlet NSTextField *ioIndicator;
 @property (weak) IBOutlet NSBox *topLine;
 
-- (CGFloat)calculatedHeight;
+- (CGFloat)calculatedHeightForWidth:(CGFloat)width;
 
 @end
 

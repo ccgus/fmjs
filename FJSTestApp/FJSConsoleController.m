@@ -49,7 +49,7 @@ NSString *FJSConsoleControllerIsRequestingInterpreterReloadNotification = @"FJSC
     
     _entryViewControllers = [NSMutableArray array];
     
-    [_outputTableView setUsesAutomaticRowHeights:YES];
+    [_outputTableView setUsesAutomaticRowHeights:NO]; // We calculate these in tableView:heightOfRow:, so that long entries wrap.
     [_outputTableView setDataSource:self];
     [_outputTableView setDelegate:self];
     [_outputTableView reloadData];
@@ -379,7 +379,19 @@ NSString *FJSConsoleControllerIsRequestingInterpreterReloadNotification = @"FJSC
 }
 
 - (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row {
-    return [[_entryViewControllers objectAtIndex:row] calculatedHeight];
+    
+    CGFloat width = [[[tableView tableColumns] firstObject] width];
+    
+    return [[_entryViewControllers objectAtIndex:row] calculatedHeightForWidth:width];
+}
+
+- (void)tableViewColumnDidResize:(NSNotification *)notification {
+    
+    // The entries might wrap differently now, so their heights need to be recalculated.
+    [NSAnimationContext beginGrouping];
+    [[NSAnimationContext currentContext] setDuration:0];
+    [_outputTableView noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, [_outputTableView numberOfRows])]];
+    [NSAnimationContext endGrouping];
 }
 
 - (void)console:(FJSConsoleInputField*)f didKepressUp:(id)sender {
